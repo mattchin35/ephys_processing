@@ -1,7 +1,7 @@
 """Shared Open Ephys entry point for workstation and Slurm execution.
 
-Edit the session configuration below, then run this file with uv. Processing
-and inspection use the existing helpers in src/preprocessing.
+Edit the CatGT or legacy session settings below, then run this file with uv.
+Processing and inspection use the existing helpers in src/preprocessing.
 """
 
 import argparse
@@ -42,14 +42,39 @@ from src.preprocessing.preprocess_openephys import (
     validate_open_ephys_probe,
 )
 
+USE_CATGT = True
+DRY_RUN = False  # Validate and print the plan; set False to process data.
 
-# Session configuration: edit SESSION_ROOT for the workstation or cluster.
-DRY_RUN = True  # Validate and print the plan; set False to process data.
-SESSION_NAME = "CT026_20260801_latent_inference"
-SUBJECT_ID = "CT026"
+#####################################################################################################
+# CatGT preprocessing settings, used with USE_CATGT = True.
+#####################################################################################################
+# Editable CatGT example: the full CT031 ProbeB recording. Add one dict per
+# recording. Omit rows for the full file, or set rows to (start, stop) with
+# zero-based source frame indices and an exclusive stop.
+_CATGT_EXAMPLE_RAW_ROOT = (
+    Path.home() / "Documents/EXPERIMENTS/contextProjectData/CT031/CT031_20261206_test/ephys/raw"
+)
+CATGT_INPUTS = [
+    {
+        "binary": _CATGT_EXAMPLE_RAW_ROOT
+        / "OpenEphys/2026-12-06_19-45-31/Record Node 108/experiment1/recording1"
+        / "continuous/Neuropix-PXI-106.ProbeB/continuous.dat",
+        "run_label": "source-names",  # Distinguish this run from the earlier ProbeB output.
+    },
+]
+CATGT_NATIVE_META = (
+    _CATGT_EXAMPLE_RAW_ROOT / "SpikeGLX/myRun_g0/myRun_g0_imec0/myRun_g0_t0.imec0.ap.meta"
+)
+CATGT_INSTALL_DIR = Path.home() / "Documents/spikeglx_tools/CatGT-linux"
+
+#####################################################################################################
+# SpikeInterface preprocessing settings, used with USE_CATGT = False.
+#####################################################################################################
+SESSION_NAME = "CT031_20261206_test"
+SUBJECT_ID = "CT031"
 SESSION_ROOT = Path.home() / "contextProjectData" / SUBJECT_ID / SESSION_NAME
 EXPERIMENT_NAME = "experiment1"
-STREAM_NAME = "Record Node 101#Neuropix-PXI-110.ProbeA"
+STREAM_NAME = "Record Node 108#Neuropix-PXI-106.ProbeA"
 
 
 # Open Ephys loading and validation settings.
@@ -365,7 +390,7 @@ def run_hpc_workflow(stage: str) -> dict[str, Any]:
     return summary
 
 
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None, *, use_config: bool = False) -> argparse.Namespace:
     """Parse command-line arguments for the shared Open Ephys entry point.
 
     Parameters
@@ -373,11 +398,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     argv : list[str] or None
         Command-line tokens excluding the executable name. Shape is
         ``(n_arguments,)``. If ``None``, ``argparse`` reads ``sys.argv``.
+    use_config : bool
+        Use the editable CatGT settings when no CatGT options are supplied.
 
     Returns
     -------
     argparse.Namespace
-        Workflow stage and optional CatGT input and runtime paths.
+        Workflow stage and optional CatGT input and runtime paths. Explicit
+        CatGT options select the CLI configuration as a whole.
     """
     parser = argparse.ArgumentParser(description="Run Open Ephys preprocessing and inspection on a workstation or cluster.")
     parser.add_argument(
@@ -394,16 +422,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--catgt-manifest", type=Path, metavar="PATH",
         help="JSON list of CatGT inputs with per-recording excerpts or path overrides.",
     )
-    parser.add_argument("--catgt-wrapper", type=Path, metavar="PATH", help="CatGT runit.sh.")
+    parser.add_argument("--catgt-install-dir", type=Path, metavar="PATH", help="Directory containing the CatGT binary.")
     parser.add_argument("--catgt-native-meta", type=Path, metavar="PATH", help="Native NP2014 AP metadata.")
-    parser.add_argument("--catgt-scratch", type=Path, metavar="PATH", help="CatGT scratch directory.")
     parser.add_argument("--catgt-run", action="store_true", help="Run CatGT. The default is a metadata-only dry run.")
     args = parser.parse_args(argv)
 
     paths = {
-        "--catgt-wrapper": args.catgt_wrapper,
+        "--catgt-install-dir": args.catgt_install_dir,
         "--catgt-native-meta": args.catgt_native_meta,
-        "--catgt-scratch": args.catgt_scratch,
     }
     args.catgt_specs = None
     if args.catgt_input or args.catgt_manifest:
@@ -424,6 +450,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             parser.error(str(error))
     elif args.catgt_run or any(paths.values()):
         parser.error("CatGT options require --catgt-input or --catgt-manifest")
+    elif use_config:
+        if args.stage not in (None, "preprocess"):
+            parser.error("CatGT supports only the preprocess stage; set USE_CATGT = False for legacy stages")
+        try:
+            args.catgt_specs = _parse_catgt_inputs(CATGT_INPUTS, "CATGT_INPUTS", Path.cwd())
+            for setting, value in {
+                "CATGT_INSTALL_DIR": CATGT_INSTALL_DIR,
+                "CATGT_NATIVE_META": CATGT_NATIVE_META,
+            }.items():
+                if not isinstance(value, (str, Path)) or not value:
+                    raise ValueError(f"{setting} must be a nonempty string or Path")
+                setattr(args, setting.lower(), Path(value).expanduser())
+            args.catgt_run = not DRY_RUN
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
 
     args.stage = args.stage or ("preprocess" if args.catgt_specs is not None else "all")
     return args
@@ -436,35 +477,49 @@ def _read_catgt_manifest(manifest: Path) -> list["InputSpec"]:
     The optional rows array contains two zero-based half-open source row bounds.
     Return one InputSpec per entry, in manifest order.
     """
-    from src.preprocessing.openephys_catgt_input import InputSpec
-
     manifest = manifest.expanduser().absolute()
     entries = json.loads(manifest.read_text(encoding="utf-8"))
+    return _parse_catgt_inputs(entries, str(manifest), manifest.parent)
+
+
+def _parse_catgt_inputs(entries: object, source: str, base_dir: Path) -> list["InputSpec"]:
+    """Validate a nonempty list of dicts and return InputSpecs in input order.
+
+    The source string labels errors. Relative str or Path fields are resolved
+    against base_dir. The optional rows list or tuple contains two integer
+    bounds in zero-based source frames, with an exclusive stop.
+    """
+    from src.preprocessing.openephys_catgt_input import InputSpec
+
     if not isinstance(entries, list) or not entries:
-        raise ValueError(f"{manifest}: expected a nonempty JSON list of CatGT inputs")
+        raise ValueError(f"{source}: expected a nonempty list of CatGT inputs")
 
     path_fields = ("binary", "session_root", "settings_xml", "structure_oebin", "sample_numbers", "imro")
     text_fields = ("run_label", "stream_name")
     allowed_fields = {*path_fields, *text_fields, "rows"}
     specs = []
     for index, entry in enumerate(entries, start=1):
-        label = f"{manifest}, input {index}"
+        label = f"{source}, input {index}"
         if not isinstance(entry, dict) or not entry.get("binary"):
             raise ValueError(f"{label}: expected an object with a binary path")
         unexpected = entry.keys() - allowed_fields
         if unexpected:
-            raise ValueError(f"{label}: unknown fields {', '.join(sorted(unexpected))}")
-        for field in (*path_fields, *text_fields):
+            raise ValueError(f"{label}: unknown fields {', '.join(sorted(map(str, unexpected)))}")
+        for field in path_fields:
+            value = entry.get(field)
+            if value is not None and (not isinstance(value, (str, Path)) or not value):
+                raise ValueError(f"{label}: {field} must be a nonempty string or Path")
+        for field in text_fields:
             value = entry.get(field)
             if value is not None and (not isinstance(value, str) or not value):
                 raise ValueError(f"{label}: {field} must be a nonempty string")
         rows = entry.get("rows")
         if rows is not None and (
-            not isinstance(rows, list) or len(rows) != 2 or any(type(row) is not int for row in rows)
+            not isinstance(rows, (list, tuple)) or len(rows) != 2 or any(type(row) is not int for row in rows)
         ):
-            raise ValueError(f"{label}: rows must be a two-element JSON array of integers")
+            raise ValueError(f"{label}: rows must contain two integer source frame bounds")
         specs.append(InputSpec(
-            **{field: manifest.parent / Path(entry[field]).expanduser()
+            **{field: base_dir / Path(entry[field]).expanduser()
                for field in path_fields if entry.get(field) is not None},
             rows=tuple(rows) if rows is not None else None,
             run_label=entry.get("run_label"),
@@ -488,15 +543,14 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         CatGT batch result when selected. Otherwise, a validation report when
         DRY_RUN is True or a workflow summary when DRY_RUN is False.
     """
-    args = parse_args(argv)
+    args = parse_args(argv, use_config=USE_CATGT)
     if args.catgt_specs is not None:
         from src.preprocessing.openephys_catgt import run_batch
 
         summary = run_batch(
             args.catgt_specs,
-            wrapper=args.catgt_wrapper,
+            install_dir=args.catgt_install_dir,
             native_meta=args.catgt_native_meta,
-            scratch_root=args.catgt_scratch,
             dry_run=not args.catgt_run,
         )
         summary["dry_run"] = not args.catgt_run

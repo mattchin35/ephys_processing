@@ -6,6 +6,10 @@ Analysis pipeline for ephys data. Supports SGLX; now implementing OpenEphys supp
 Open Ephys preprocessing
 ------------
 
+This section describes the legacy SpikeInterface preprocessing route. Set
+`USE_CATGT = False` in `run_openephys_preprocessing.py` before following these
+steps. The CatGT route is documented below.
+
 Use **`run_openephys_preprocessing.py`** in the project root on both the
 workstation and the cluster. It replaces `preprocess_oe_hpc.py`; the old
 `main_oe_hpc.py` launcher reference was stale.
@@ -46,20 +50,21 @@ workstation and the cluster. It replaces `preprocess_oe_hpc.py`; the old
    the log directory must already exist. Its only executable command invokes
    the same Python entry point through uv.
 
-**Dry run is enabled by default.** Leave `DRY_RUN = True` in the Python
-script to validate the selected session and print the plan without creating
-processing outputs or reading signal samples. Set `DRY_RUN = False` to run
-processing; the workstation and Slurm commands stay the same. Validation
+For this legacy SpikeInterface workflow, `DRY_RUN = True` validates the
+selected session and prints a plan without creating processing outputs or
+reading signal samples. Set `DRY_RUN = False` to run processing. Validation
 checks input/probe metadata, planned output locations, existing output files,
 and required inspection inputs. It does not test filtering, signal quality,
 sampled AP ranges, available disk space, or guarantee future write access.
 `--help` only checks imports/argument parsing; run without it for validation.
 
-Both commands default to `--stage all`: preprocessing followed by binary
-inspection. To run either stage separately, append `--stage preprocess` or
-`--stage inspect` to the workstation or `sbatch` command. Inspection requires
-the existing AP and LFP outputs. A dry run of `all` treats enabled preprocessing
-products as future inspection inputs; disabled products must already exist.
+In this legacy SpikeInterface workflow, both commands default to `--stage all`:
+preprocessing followed by binary inspection. To run either stage separately,
+append `--stage preprocess` or `--stage inspect` to the workstation or `sbatch`
+command. Inspection requires the existing AP and LFP outputs. A dry run of
+`all` treats enabled preprocessing products as future inspection inputs;
+disabled products must already exist. The `--stage` options apply to this
+legacy workflow; CatGT supports preprocessing only.
 
 Raw data are read from `SESSION_ROOT/ephys/raw`. Outputs are saved under
 `SESSION_ROOT/ephys/derived/<sanitized-stream-name>/`: probe layout,
@@ -77,49 +82,58 @@ inspection outputs; it does not run spike sorting.
 
 ### CatGT broadband preprocessing
 
-Use the same entry point for the workstation CatGT workflow. The initial
-scope is 30 kHz NP2014 broadband data with 384 saved neural channels, no SY
-column, and an external probe reference. Cluster use is pending qualification.
-See the [CatGT workflow specification](docs/openephys_catgt_workflow_spec.md)
-for processing and metadata details.
-
-Create a JSON manifest containing one object per input. Paths may be absolute
-or relative to the manifest. This one-input shape matches the verified CT031
-ProbeB excerpt. Replace the example paths and use a fresh `run_label` for each
-run.
-
-```json
-[
-  {
-    "binary": "/data/CT031/session/ephys/raw/OpenEphys/acquisition/Record Node 108/experiment1/recording1/continuous/Neuropix-PXI-106.ProbeB/continuous.dat",
-    "session_root": "/data/CT031/session",
-    "rows": [120000, 165001],
-    "run_label": "probeB_excerpt_120000_165001"
-  }
-]
-```
-
-Run a dry run from the project root. Add `--catgt-run` to the same command
-to process the input.
+The entry point ships with `USE_CATGT = True`, `DRY_RUN = True`, and the full
+CT031 ProbeB source configured in editable constants at the top of
+`run_openephys_preprocessing.py`. The default `run_label` is `source-names` so
+this example has a destination distinct from the earlier ProbeB output. From
+the project root, run the no-argument command to inspect the plan:
 
 ```bash
-uv run --locked run_openephys_preprocessing.py \
-  --catgt-manifest /data/config/ct031_probeB.json \
-  --catgt-wrapper /opt/CatGT-linux/runit.sh \
-  --catgt-native-meta /data/reference/NP2014_native.ap.meta \
-  --catgt-scratch /data/catgt_scratch
+uv run --locked run_openephys_preprocessing.py
 ```
 
-Keep the executable wrapper and scratch path free of spaces. Successful outputs
-go under `<session>/ephys/derived/<sanitized-stream>/catgt/<recording-run>/`.
-This directory contains a `validation.json` and a CatGT folder for each
-segment with its AP and LF `.bin`/`.meta` pairs. The input log is under the
-sibling `logs/` directory or the scratch `logs/` directory if the session
-location is unavailable. An existing destination is a collision. Choose a
-fresh run label for a repeat. In a batch, the launcher continues after an input fails and
-returns a nonzero exit status if any input failed. A single input can instead
-be selected with `--catgt-input /path/to/continuous.dat` when no row excerpt
-or path overrides are needed.
+The default run validates the configured input and prints the plan without
+running CatGT. Inspect the paths and validation report, then set `DRY_RUN = False`
+in the Python file and rerun the identical command to process data. The
+editable configuration uses `CATGT_INSTALL_DIR`, the directory containing the
+lab `CatGT` executable, and `CATGT_NATIVE_META`, the native NP2014 AP metadata
+file. The repo's `src/shell_scripts/run_catgt.sh` receives the executable path
+and each CatGT argument as a separate argument. It runs executable binaries
+directly and uses the system Linux loader for a readable lab binary that lacks
+execute permission.
+
+Edit `CATGT_INPUTS` for the recordings to process. Add one dictionary per
+probe/input, with `binary` set to that probe's full `continuous.dat` path.
+Optional `session_root`, `settings_xml`, `structure_oebin`, `sample_numbers`,
+`imro`, and `stream_name` values override auto-detected locations or stream
+selection when needed. `rows` optionally selects a zero-based half-open source
+frame interval `(start, stop)`; omit it to process the full file. Each input
+must be one contiguous run: a sample-counter gap or reset fails that input and
+reports the first discontinuity row and adjacent counter values. Set an
+optional `run_label` to distinguish runs or excerpts; use a fresh label when
+repeating a run so output destinations do not collide.
+
+Alternatively, the CLI accepts repeatable `--catgt-input` or
+`--catgt-manifest`, plus `--catgt-install-dir DIR` and
+`--catgt-native-meta FILE`. These options select a metadata-only dry run;
+`--catgt-run` starts processing. The manifest supports row selections and
+path overrides. CatGT is an external dependency installed separately.
+Cluster use is pending qualification.
+
+The supported scope is 30 kHz NP2014 broadband data with 384 saved neural
+channels, no SY column, and an external probe reference. See the
+[CatGT workflow specification](docs/openephys_catgt_workflow_spec.md) for
+processing and metadata details. Successful outputs go under
+`<session>/ephys/derived/<sanitized-stream>/catgt/<recording-run>/`, with a
+`validation.json`; the AP and LF `.bin`/`.meta` pairs are flat in that
+directory. Logs are in the sibling `catgt/logs/` directory. Staging and
+temporary CatGT output use a temporary directory inside that session's
+`ephys/derived` and are cleaned up afterward. Existing destinations are
+collisions. A batch continues after an input fails and returns a nonzero exit
+status if any input failed.
+
+To return to the legacy SpikeInterface workflow, set `USE_CATGT = False` at
+the top of the Python file, then follow the legacy steps above.
 
 Project Organization
 ------------
