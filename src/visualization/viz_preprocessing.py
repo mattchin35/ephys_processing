@@ -3,7 +3,7 @@ import dataclasses
 import numpy as np
 import scipy as sp
 import matplotlib.pyplot as plt
-from matplotlib.colors import LogNorm
+from matplotlib.colors import LogNorm, Normalize
 from matplotlib.ticker import MaxNLocator
 try:
     import seaborn as sns
@@ -52,26 +52,52 @@ def plot_PSD(freq: np.ndarray, psd: np.ndarray, title: str='', figure_path: Path
     plt.close('all')
 
 
-def plot_heatmap(data: np.ndarray, xticks=None, yticks=None, title: str='', figure_path: Path | None = None):
+def plot_heatmap(
+    data: np.ndarray, xticks=None, yticks=None, title: str = '', figure_path: Path | None = None,
+    *, output_path: Path | None = None, row_shanks: np.ndarray | None = None,
+    xlabel: str = 'Time (s)', colorbar_label: str = 'RMS (uV)', norm: Normalize | None = None,
+) -> None:
+    """Save a heatmap of data shaped (channel rows, time or frequency bins).
+
+    Tick dictionaries supply bin indices and labels in the requested axis
+    units. row_shanks is an optional integer array of length channel rows,
+    ordered in contiguous shank groups. The colorbar label specifies the
+    data units and norm controls the color scale. Save to output_path when
+    provided, or use the legacy figure_path directory and title to name it.
+    """
     f, ax = plt.subplots()
     if sns is not None:
-        ax = sns.heatmap(data=data, ax=ax, cbar=True, cbar_kws={'label': 'RMS (uV)'})
+        ax = sns.heatmap(data=data, ax=ax, cbar=True, cbar_kws={'label': colorbar_label}, norm=norm)
         cbar = ax.collections[0].colorbar
+        bin_center_offset = 0.5
     else:
-        image = ax.imshow(data, aspect="auto", interpolation="nearest")
-        cbar = f.colorbar(image, ax=ax, label="RMS (uV)")
+        origin = 'upper' if output_path is not None else None
+        image = ax.imshow(data, aspect="auto", interpolation="nearest", norm=norm, origin=origin)
+        cbar = f.colorbar(image, ax=ax, label=colorbar_label)
+        bin_center_offset = 0.0
     cbar.ax.tick_params(labelsize=10)
 
-    ax.set_xlabel('Time (s)')
+    ax.set_xlabel(xlabel)
     ax.set_ylabel('Channel')
     if title:
         ax.set_title(title)
     if xticks is not None:
         # ax.set_xticks(np.arange(rms_data.shape[1]), xticks.astype(int))
         # ax.set_xticks(xticks, xticks.astype(int))
-        ax.set_xticks(xticks['ticks'], xticks['labels'])
-        plt.xticks(fontsize=10, rotation=90)
-    if yticks is not None:
+        ticks = xticks['ticks']
+        if output_path is not None:
+            ticks = np.asarray(ticks) + bin_center_offset
+        ax.set_xticks(ticks, xticks['labels'])
+        ax.tick_params(axis='x', labelsize=10, labelrotation=90)
+    if row_shanks is not None:
+        shank_starts = np.flatnonzero(np.diff(row_shanks)) + 1
+        for start in shank_starts:
+            ax.axhline(start + bin_center_offset - 0.5, color='white', linestyle='--', linewidth=1.2)
+        edges = np.r_[0, shank_starts, len(row_shanks)]
+        centers = (edges[:-1] + edges[1:] - 1) / 2 + bin_center_offset
+        ax.set_yticks(centers, [f'Shank {row_shanks[start]}' for start in edges[:-1]])
+        ax.set_ylabel('')
+    elif yticks is not None:
         # ax.set_yticks(np.arange(rms_data.shape[0]), yticks.astype(int))
         ax.set_yticks(yticks['ticks'], yticks['labels'])
     else:
@@ -80,8 +106,14 @@ def plot_heatmap(data: np.ndarray, xticks=None, yticks=None, title: str='', figu
     ax.invert_yaxis()
     plt.tight_layout()
     # plt.show()
-    _save_figure(f, processing_step='preprocessing', name=title, figure_path=figure_path)
-    plt.close('all')
+    if output_path is None:
+        _save_figure(f, processing_step='preprocessing', name=title, figure_path=figure_path)
+        plt.close('all')
+    else:
+        try:
+            f.savefig(output_path, dpi=150, facecolor='white')
+        finally:
+            plt.close(f)
 
 
 def plot_IBL_metrics_NP1(data_dict: Dict[str, Any], tag: str, figure_path: Path | None = None) -> None:

@@ -43,7 +43,7 @@ from src.preprocessing.preprocess_openephys import (
 )
 
 USE_CATGT = True
-DRY_RUN = False  # Validate and print the plan; set False to process data.
+DRY_RUN = False  # Set True to preview planned outputs without processing data.
 
 #####################################################################################################
 # CatGT preprocessing settings, used with USE_CATGT = True.
@@ -59,13 +59,17 @@ CATGT_INPUTS = [
         "binary": _CATGT_EXAMPLE_RAW_ROOT
         / "OpenEphys/2026-12-06_19-45-31/Record Node 108/experiment1/recording1"
         / "continuous/Neuropix-PXI-106.ProbeB/continuous.dat",
-        "run_label": "source-names",  # Distinguish this run from the earlier ProbeB output.
+        "run_label": "inspection",  # Distinguish this run from the earlier ProbeB output.
     },
 ]
 CATGT_NATIVE_META = (
     _CATGT_EXAMPLE_RAW_ROOT / "SpikeGLX/myRun_g0/myRun_g0_imec0/myRun_g0_t0.imec0.ap.meta"
 )
 CATGT_INSTALL_DIR = Path.home() / "Documents/spikeglx_tools/CatGT-linux"
+CATGT_WRITE_CHANNEL_QUALITY = True
+CATGT_SAVE_PROBE_LAYOUT = True
+CATGT_WRITE_CHANMAP = True
+CATGT_RUN_INSPECTION = True  # Save AP/LF RMS and LF PSD metrics and plots.
 
 #####################################################################################################
 # SpikeInterface preprocessing settings, used with USE_CATGT = False.
@@ -120,6 +124,7 @@ AP_PROGRESS_BAR = True
 DETECT_CHANNEL_QUALITY_FILE = True
 CHANNEL_QUALITY_SOURCE = "ap"
 CHANNEL_QUALITY_METHOD = "coherence+psd"
+# CatGT and SpikeInterface share the quality depth and sampling settings.
 CHANNEL_QUALITY_OUTSIDE_LOCATION = "top"
 CHANNEL_QUALITY_DIRECTION = "y"
 CHANNEL_QUALITY_SEED = 0
@@ -404,8 +409,9 @@ def parse_args(argv: list[str] | None = None, *, use_config: bool = False) -> ar
     Returns
     -------
     argparse.Namespace
-        Workflow stage and optional CatGT input and runtime paths. Explicit
-        CatGT options select the CLI configuration as a whole.
+        Workflow stage, optional CatGT input and runtime paths, and a flag
+        for whether editable CatGT settings were selected. Explicit CatGT
+        options select the CLI configuration as a whole.
     """
     parser = argparse.ArgumentParser(description="Run Open Ephys preprocessing and inspection on a workstation or cluster.")
     parser.add_argument(
@@ -432,6 +438,7 @@ def parse_args(argv: list[str] | None = None, *, use_config: bool = False) -> ar
         "--catgt-native-meta": args.catgt_native_meta,
     }
     args.catgt_specs = None
+    args.catgt_use_config = False
     if args.catgt_input or args.catgt_manifest:
         if args.stage not in (None, "preprocess"):
             parser.error("CatGT supports only the preprocess stage")
@@ -463,6 +470,7 @@ def parse_args(argv: list[str] | None = None, *, use_config: bool = False) -> ar
                     raise ValueError(f"{setting} must be a nonempty string or Path")
                 setattr(args, setting.lower(), Path(value).expanduser())
             args.catgt_run = not DRY_RUN
+            args.catgt_use_config = True
         except (OSError, ValueError) as error:
             parser.error(str(error))
 
@@ -547,11 +555,27 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     if args.catgt_specs is not None:
         from src.preprocessing.openephys_catgt import run_batch
 
+        inspection = None
+        if args.catgt_use_config:
+            from src.preprocessing.openephys_catgt_inspection import InspectionOptions
+
+            inspection = InspectionOptions(
+                quality=CATGT_WRITE_CHANNEL_QUALITY,
+                probe_layout=CATGT_SAVE_PROBE_LAYOUT,
+                chanmap=CATGT_WRITE_CHANMAP,
+                waveform=CATGT_RUN_INSPECTION,
+                quality_seed=CHANNEL_QUALITY_SEED,
+                quality_num_random_chunks=CHANNEL_QUALITY_NUM_RANDOM_CHUNKS,
+                quality_chunk_duration_s=CHANNEL_QUALITY_CHUNK_DURATION_S,
+                quality_outside_channels_location=CHANNEL_QUALITY_OUTSIDE_LOCATION,
+                quality_direction=CHANNEL_QUALITY_DIRECTION,
+            )
         summary = run_batch(
             args.catgt_specs,
             install_dir=args.catgt_install_dir,
             native_meta=args.catgt_native_meta,
             dry_run=not args.catgt_run,
+            inspection=inspection,
         )
         summary["dry_run"] = not args.catgt_run
         print(json.dumps(summary, indent=2))

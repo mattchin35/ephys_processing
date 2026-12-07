@@ -5,18 +5,25 @@ import scipy as sp
 from typing import Tuple, Dict, Any, Iterable, Callable
 from functools import partial
 import spikeinterface.full as si
-import subset_helpers as sh
+from src.preprocessing import subset_helpers as sh
 
 
-def get_channelwise_PSD(get_channel: Callable, channel_ids: Iterable[Any], sample_rate: int, nperseg: int = 1024) \
-        -> Tuple[np.ndarray, np.ndarray]:
-    """
-    Calculate PSD for a single channel of data.
+def get_channelwise_PSD(
+    get_channel: Callable, channel_ids: Iterable[Any], sample_rate: int, nperseg: int = 1024,
+    *, show_progress: bool = True,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Return frequency bins in Hz and Welch spectra in input units squared per Hz.
+
+    Pass sized channel IDs in output row order and a callable that returns
+    samples for one ID along its last axis. The sampling rate is in Hz and
+    nperseg counts samples. Spectra stack along a leading channel axis, with
+    frequency on the last axis. Set show_progress=False to suppress stdout.
     """
     psd = []
     nchannels = len(channel_ids)
     for i, ch in enumerate(channel_ids):
-        print('Calculating PSD for channel {} of {}'.format(i, nchannels))
+        if show_progress:
+            print('Calculating PSD for channel {} of {}'.format(i, nchannels))
         data = get_channel(channel_id=ch)
         freqs, tmp_psd = sp.signal.welch(data, sample_rate, nperseg=nperseg)
         psd.append(tmp_psd)

@@ -19,9 +19,15 @@ from uuid import uuid4
 
 import numpy as np
 
+from src.preprocessing.openephys_catgt_inspection import (
+    InspectionOptions,
+    build_inspection,
+    planned_inspection_artifacts,
+)
 from src.preprocessing.openephys_catgt_input import (
     CHANNEL_COUNT,
     FRAME_BYTES,
+    SHANK_PITCH_UM,
     InputSpec,
     Recording,
     SourceSpan,
@@ -39,7 +45,7 @@ CATGT_PROFILE = (
     "-apfilter=butter,12,300,10000", "-lffilter=butter,12,1,500",
     "-loccar_um=40,160", "-gfix=0.4,0.10,0.02", f"-ap2lf_dwnsmp={LF_DECIMATION}",
 )
-VALIDATION_VERSION = 2
+VALIDATION_VERSION = 3
 CATGT_LAUNCHER = Path(__file__).resolve().parents[1] / "shell_scripts" / "run_catgt.sh"
 
 
@@ -49,12 +55,14 @@ def run_batch(
     install_dir: Path,
     native_meta: Path,
     dry_run: bool = False,
+    inspection: InspectionOptions | None = None,
 ) -> dict:
     """Process InputSpecs in order and return per-input status and a failure count.
 
     Paths identify the CatGT installation directory and NP2014 reference
-    metadata. A dry run reads sidecars only and creates no files. Result paths
-    are strings and row ranges are zero-based and half-open.
+    metadata. A dry run reads sidecars only, previews any requested
+    inspection artifact paths relative to the destination, and creates no
+    files. Result paths are strings and row ranges are zero-based and half-open.
     """
     executable = Path(install_dir).expanduser().absolute() / "CatGT"
     native_meta = Path(native_meta).expanduser().absolute()
@@ -93,8 +101,10 @@ def run_batch(
         if dry_run:
             if "error" not in item:
                 item["status"] = "dry_run"
+                if inspection is not None:
+                    item["planned_inspection_artifacts"] = planned_inspection_artifacts(inspection)
         elif recording is not None:
-            _execute_input(item, recording, span, executable, native_meta)
+            _execute_input(item, recording, span, executable, native_meta, inspection)
 
     results = [item for item, _, _ in prepared]
     return {"inputs": results, "failed": sum(item["status"] == "failed" for item in results),
@@ -109,11 +119,12 @@ def _check_runtime_paths(executable: Path) -> None:
 
 
 def _execute_input(item: dict, recording: Recording, span: SourceSpan | None,
-                   executable: Path, native_meta: Path) -> None:
+                   executable: Path, native_meta: Path, inspection: InspectionOptions | None) -> None:
     """Update a result dict and write a session-local command and diagnostics log.
 
     The span holds original row bounds and the acquisition origin, or is None
-    after input validation failed. Runtime inputs are absolute Paths.
+    after input validation failed. Runtime inputs are absolute Paths. The
+    optional inspection settings apply only to successfully processed inputs.
     """
     directory = recording.destination.parent / "logs"
     try:
@@ -134,7 +145,7 @@ def _execute_input(item: dict, recording: Recording, span: SourceSpan | None,
                   f"Destination: {item['destination']}\n")
         try:
             if "error" not in item:
-                _process_input(recording, span, executable, native_meta, log)
+                _process_input(recording, span, executable, native_meta, log, inspection)
                 item["status"] = "success"
         except Exception as error:
             item.update(status="failed", error=str(error))
@@ -144,11 +155,12 @@ def _execute_input(item: dict, recording: Recording, span: SourceSpan | None,
 
 
 def _process_input(recording: Recording, span: SourceSpan, executable: Path,
-                   native_meta: Path, log: TextIO) -> None:
+                   native_meta: Path, log: TextIO, inspection: InspectionOptions | None) -> None:
     """Process a contiguous span of source rows and publish the verified AP/LF pairs.
 
     Binary and reference metadata locations are absolute Paths. Write diagnostics
-    to the open text log and leave the published result in recording.destination.
+    to the open text log and verify any requested inspection artifacts before
+    publishing the result in recording.destination.
     """
     destination = recording.destination
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -182,6 +194,11 @@ def _process_input(recording: Recording, span: SourceSpan, executable: Path,
         assembly = work / "result"
         assembly.mkdir()
         validation.update(_run_catgt(recording, span, work, assembly, log, executable))
+        if inspection is not None:
+            validation["inspection"] = build_inspection(assembly, recording, span, validation, inspection, log)
+            for relative_path in planned_inspection_artifacts(inspection).values():
+                if not (assembly / relative_path).is_file():
+                    raise FileNotFoundError(f"Missing CatGT inspection artifact: {relative_path}")
         (assembly / "validation.json").write_text(json.dumps(validation, indent=2) + "\n",
                                                   encoding="utf-8")
         _rename_without_replacing(assembly, destination)
@@ -199,7 +216,7 @@ def _identify_installation(executable: Path) -> dict[str, dict[str, str]]:
 
 def _run_catgt(recording: Recording, span: SourceSpan, work: Path,
                assembly: Path, log: TextIO, executable: Path) -> dict:
-    """Stage, run and verify AP/LF; return measurements and frame mappings.
+    """Stage, run and verify AP/LF; return measurements, frames and channel mappings.
 
     Work and assembly are session-local temporary directory Paths. The CatGT
     binary is an absolute Path and log is an open text stream. Binaries on disk
@@ -240,17 +257,58 @@ def _run_catgt(recording: Recording, span: SourceSpan, work: Path,
     frames = span.stop - span.start
     counters = np.load(recording.sample_numbers_path, mmap_mode="r", allow_pickle=False)
     checks = {}
+    gains = {}
     for band, stride in (("ap", 1), ("lf", LF_DECIMATION)):
         binary = probe_folder / f"{run_name}_tcat.imec0.{band}.bin"
         output_frames = 1 + (frames - 1) // stride
         rate_hz = recording.sample_rate_hz // stride
-        checks[band] = _verify_output(binary, band, recording, output_frames, rate_hz)
+        checks[band], gains[band] = _verify_output(binary, band, recording, output_frames, rate_hz)
         checks[band]["source_row_checks"] = _verify_row_mapping(span, counters, output_frames, stride)
         checks[band]["binary"] = binary.name
         metadata = binary.with_suffix(".meta")
+        checks[band]["metadata"] = metadata.name
+        _write_published_metadata(metadata, assembly / metadata.name, recording.destination / binary.name)
         binary.rename(assembly / binary.name)
-        metadata.rename(assembly / metadata.name)
-    return {"stage": stage, "outputs": checks, "command": command}
+    channels = _verified_channel_rows(recording, gains["ap"], gains["lf"])
+    return {"stage": stage, "outputs": checks, "channels": channels, "command": command}
+
+
+def _verified_channel_rows(recording: Recording, ap_gains: np.ndarray,
+                           lf_gains: np.ndarray) -> list[dict]:
+    """Return 384 channel records in verified zero-based AP and LF column order.
+
+    Both gain vectors have shape (384,) in binary column order and units of
+    microvolts per count. Rows retain the original zero-based OEBIN columns
+    and site IDs, with shank-local and probe-wide coordinates in micrometers.
+    """
+    return [
+        {
+            "ap_column": column,
+            "source_column": channel.source_column,
+            "source_channel_id": channel.source_channel_id,
+            "acquisition_channel": channel.acquisition_channel,
+            "shank": channel.shank,
+            "electrode": channel.local_electrode,
+            "bank": channel.bank,
+            "x_shank_um": channel.x_um,
+            "x_probe_um": channel.x_um + SHANK_PITCH_UM * channel.shank,
+            "y_um": channel.y_um,
+            "source_gain_uv_per_count": channel.gain_uv,
+            "ap_gain_uv_per_count": float(ap_gains[column]),
+            "lf_gain_uv_per_count": float(lf_gains[column]),
+        }
+        for column, channel in enumerate(recording.channels)
+    ]
+
+
+def _write_published_metadata(source: Path, assembled: Path, published_binary: Path) -> None:
+    """Copy the CatGT .meta Path to assembly with a single final binary Path field."""
+    with assembled.open("x", encoding="utf-8") as output:
+        for line in source.read_text(encoding="utf-8").splitlines():
+            key, _, _ = line.partition("=")
+            if key.removeprefix("~") != "fileName":
+                output.write(line + "\n")
+        output.write(f"fileName={published_binary}\n")
 
 
 def _span_mapping(span: SourceSpan) -> dict[str, int]:
@@ -264,8 +322,13 @@ def _span_mapping(span: SourceSpan) -> dict[str, int]:
 
 
 def _verify_output(binary: Path, band: str, recording: Recording,
-                   frames: int, rate_hz: int) -> dict:
-    """Check a generated (channel, frame) reader view and return measured layout."""
+                   frames: int, rate_hz: int) -> tuple[dict, np.ndarray]:
+    """Check an AP or LF int16 binary Path with (384, frames) reader axes.
+
+    `band` is "ap" or "lf", and `rate_hz` is the integer sample rate in Hz.
+    Return the measured layout and a shape-(384,) gain vector in binary column
+    order, in microvolts per count.
+    """
     if not binary.is_file() or not binary.with_suffix(".meta").is_file():
         raise FileNotFoundError(f"CatGT output binary or metadata missing for {binary.name}")
     expected_bytes = FRAME_BYTES * frames
@@ -276,6 +339,7 @@ def _verify_output(binary: Path, band: str, recording: Recording,
             or traces.shape != shape or traces.flags.writeable or traces.dtype != np.dtype("<i2")
             or rate != rate_hz or float(metadata["imSampRate"]) != rate_hz):
         raise ValueError(f"{binary.name} readback disagrees with the expected rate or dimensions")
+    # Comparing the full map strings also checks the order of every site and channel.
     same_fields = ("imDatPrb_pn", "imDatPrb_type", "imDatPrb_sn", "imroTbl",
                    "snsGeomMap", "acqApLfSy", "snsSaveChanSubset", "nSavedChans", "typeThis",
                    "imChan0Ref", "firstSample")
@@ -293,8 +357,8 @@ def _verify_output(binary: Path, band: str, recording: Recording,
     gains = get_binary_gain_factors(metadata)
     if not np.allclose(gains, recording.native_gain_uv, rtol=1e-7, atol=0):
         raise ValueError(f"{binary.name} changed the native NP2014 voltage scale")
-    return {"n_channels": shape[0], "n_frames": shape[1], "sample_rate_hz": rate,
-            "file_size_bytes": expected_bytes, "first_sample": int(metadata["firstSample"])}
+    return ({"n_channels": shape[0], "n_frames": shape[1], "sample_rate_hz": rate,
+             "file_size_bytes": expected_bytes, "first_sample": int(metadata["firstSample"])}, gains)
 
 
 def _verify_row_mapping(span: SourceSpan, counters: np.ndarray, frames: int,

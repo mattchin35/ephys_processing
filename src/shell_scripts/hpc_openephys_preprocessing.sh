@@ -28,4 +28,4 @@
 
 #SBATCH --mail-user=matthew.chin@einsteinmed.edu # Where to send mail
 
-uv run --locked --project "$HOME/ephys_processing" "$HOME/ephys_processing/run_openephys_preprocessing.py" "$@"
+MPLBACKEND=Agg uv run --locked --project "$HOME/ephys_processing" "$HOME/ephys_processing/run_openephys_preprocessing.py" "$@"

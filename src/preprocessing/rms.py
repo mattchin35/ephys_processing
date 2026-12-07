@@ -6,8 +6,8 @@ import numpy as np
 from typing import Tuple, Dict, Any, Callable
 from functools import partial
 import spikeinterface.full as si
-import subset_helpers as subset
-import preprocess_io as io
+from src.preprocessing import preprocess_io as io
+from src.preprocessing import subset_helpers as subset
 
 eps = np.finfo(float).eps
 

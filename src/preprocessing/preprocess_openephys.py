@@ -9,7 +9,6 @@ import json
 from pathlib import Path
 import re
 from typing import Any
-import csv
 import warnings
 
 import matplotlib.pyplot as plt
@@ -18,9 +17,12 @@ import spikeinterface.preprocessing as spre
 import spikeinterface.extractors as se
 from spikeinterface.core import write_binary_recording
 from spikeinterface.extractors.extractor_classes import OpenEphysBinaryRecordingExtractor
+from probeinterface import Probe
 from probeinterface.plotting import plot_probe
 from scipy.io import savemat
 import numpy as np
+
+from src.preprocessing._channel_quality_report import write_channel_quality_report
 
 
 STREAM_TABLE_COLUMNS = [
@@ -353,19 +355,6 @@ def plot_probe_channel_map(
     if save and output_root is None:
         raise ValueError("output_root must be provided when save=True")
 
-    fig, ax = plt.subplots(figsize=(6, 14))
-    plot_probe(
-        probe,
-        ax=ax,
-        with_contact_id=False,
-        with_device_index=False,
-        title=False,
-    )
-    ax.set_title(f"{stream_name} recorded contacts")
-    ax.set_xlabel("x position (um)")
-    ax.set_ylabel("y position (um)")
-    fig.tight_layout()
-
     figure_path = None
     if save:
         stream_output_dir = build_stream_output_dir(
@@ -373,13 +362,37 @@ def plot_probe_channel_map(
             stream_name=stream_name,
         )
         figure_path = stream_output_dir / "probe_layout.png"
-        fig.savefig(figure_path, dpi=200)
+    return _render_probe_channel_map(probe, stream_name, figure_path, show=show)
 
-    if show:
-        plt.show(block=False)
-    else:
-        plt.close(fig)
 
+def _render_probe_channel_map(
+    probe: Probe, stream_name: str, figure_path: Path | None, *, show: bool,
+) -> Path | None:
+    """Render a 2-D Probe with (contacts, x/y) positions in micrometers.
+
+    Use the stream name as text and optionally display the figure with `show`.
+    Save to the given PNG Path if supplied and return that Path, or None.
+    """
+    fig, ax = plt.subplots(figsize=(6, 14))
+    try:
+        plot_probe(
+            probe,
+            ax=ax,
+            with_contact_id=False,
+            with_device_index=False,
+            title=False,
+        )
+        ax.set_title(f"{stream_name} recorded contacts")
+        ax.set_xlabel("x position (um)")
+        ax.set_ylabel("y position (um)")
+        fig.tight_layout()
+        if figure_path is not None:
+            fig.savefig(figure_path, dpi=200)
+        if show:
+            plt.show(block=False)
+    finally:
+        if not show:
+            plt.close(fig)
     return figure_path
 
 
@@ -710,7 +723,9 @@ def _is_nidaq_stream(source_name: str) -> bool:
     return "NI-DAQ" in source_name or "NIDAQ" in source_name
 
 
-def write_kilosort_chanmap(recording, output_file: Path) -> Path:
+def write_kilosort_chanmap(
+    recording, output_file: Path, *, kcoords: np.ndarray | None = None,
+) -> Path:
     """Write a MATLAB Kilosort channel map for one loaded recording stream.
 
     Parameters
@@ -723,6 +738,9 @@ def write_kilosort_chanmap(recording, output_file: Path) -> Path:
     output_file
         Destination ``.mat`` file path. The parent directory is created if it is
         missing. The expected filename in this workflow is ``chanMap.mat``.
+    kcoords
+        Optional one-based integer group IDs with shape ``(n_channels,)`` in
+        binary column order. By default, groups follow shank encounter order.
 
     Returns
     -------
@@ -751,8 +769,15 @@ def write_kilosort_chanmap(recording, output_file: Path) -> Path:
     if not np.isfinite(sampling_frequency) or sampling_frequency <= 0:
         raise ValueError("Sampling frequency must be finite and positive")
 
-    shank_labels = _get_kilosort_shank_labels(recording=recording, n_channels=n_channels)
-    kcoords = _map_labels_to_one_based_indices(shank_labels)
+    if kcoords is None:
+        shank_labels = _get_kilosort_shank_labels(recording=recording, n_channels=n_channels)
+        kcoords = _map_labels_to_one_based_indices(shank_labels)
+    else:
+        kcoords = np.asarray(kcoords)
+        if (kcoords.shape != (n_channels,) or not np.issubdtype(kcoords.dtype, np.integer)
+                or np.any(kcoords < 1) or np.any(kcoords > np.iinfo(np.int32).max)):
+            raise ValueError("Expected one positive int32 Kilosort group ID per channel")
+        kcoords = kcoords.astype(np.int32)
 
     mat = {
         # chanMap is one-based in a MATLAB .mat channel map.
@@ -894,8 +919,6 @@ def detect_channel_quality(
     """
     output_folder = Path(output_folder)
     output_folder.mkdir(parents=True, exist_ok=True)
-    channel_quality_path = output_folder / "channel_quality.json"
-    channel_quality_csv_path = output_folder / "channel_quality.csv"
 
     bad_channel_ids, channel_labels = spre.detect_bad_channels(
         recording=recording,
@@ -923,12 +946,6 @@ def detect_channel_quality(
             f"{locations_um.shape[0]} locations for {len(channel_ids)} IDs."
         )
 
-    unique_labels, label_counts = np.unique(channel_labels, return_counts=True)
-    counts = {
-        str(label): int(count)
-        for label, count in zip(unique_labels, label_counts)
-    }
-
     channel_records = []
     for channel_id, label, location_um in zip(channel_ids, channel_labels, locations_um):
         label = str(label)
@@ -942,41 +959,17 @@ def detect_channel_quality(
             }
         )
 
-    metadata = {
-        "output_file": channel_quality_path.name,
+    settings = {
         "method": method,
         "outside_channels_location": outside_channels_location,
         "direction": direction,
         "seed": int(seed),
         "num_random_chunks": int(num_random_chunks),
         "chunk_duration_s": float(chunk_duration_s),
-        "bad_channel_ids": [str(channel_id) for channel_id in bad_channel_ids],
-        "counts": counts,
-        "inside_brain_definition": "inside_brain is false only when label == 'out'",
-        "channels": channel_records,
     }
-
-    channel_quality_path.write_text(
-        json.dumps(metadata, indent=2),
-        encoding="utf-8",
+    return write_channel_quality_report(
+        output_folder, channel_records, [str(channel_id) for channel_id in bad_channel_ids], settings,
     )
-
-    csv_columns = ["channel_id", "label", "is_good", "inside_brain", "x_um", "y_um"]
-    with channel_quality_csv_path.open("w", newline="", encoding="utf-8") as csv_file:
-        writer = csv.DictWriter(csv_file, fieldnames=csv_columns)
-        writer.writeheader()
-        writer.writerows(
-            {
-                **channel_record,
-                "is_good": channel_record["label"] == "good",
-            }
-            for channel_record in channel_records
-        )
-
-    result = dict(metadata)
-    result["channel_quality_path"] = channel_quality_path
-    result["channel_quality_csv_path"] = channel_quality_csv_path
-    return result
 
 
 def extract_lfp(

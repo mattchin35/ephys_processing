@@ -7,7 +7,7 @@ from importlib.metadata import metadata
 
 import numpy as np
 import spikeinterface.full as si
-import preprocess_io as io
+from src.preprocessing import preprocess_io as io
 
 
 class SpikeInterfaceWindowIterator:

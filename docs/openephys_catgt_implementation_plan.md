@@ -1,6 +1,6 @@
 # Open Ephys CatGT implementation plan
 
-Implement CatGT preprocessing for full-width, 384-channel NP2014 Open Ephys streams in the CT031 no-SY layout. The local CatGT route has been verified on a ProbeB excerpt, and a full ProbeB output exists. Full-run acceptance and Slurm qualification remain pending. [Workflow specification](openephys_catgt_workflow_spec.md) and [software design guidelines](SoftwareDesign.md)
+Implement CatGT preprocessing for full-width, 384-channel NP2014 Open Ephys streams in the CT031 no-SY layout. The local CatGT route and full ProbeB inspection bundle have been verified and are ready for user review. Slurm qualification follows acceptance of the bundle. [Workflow specification](openephys_catgt_workflow_spec.md) and [software design guidelines](SoftwareDesign.md)
 
 ## Architecture and dependencies
 
@@ -29,7 +29,7 @@ Implementation status: 41 targeted tests pass, including actual lab CatGT execut
 
 1. **Complete:** the local CatGT executable and loader path were verified; the current workflow records a SHA-256 fingerprint for the CatGT executable and wrapper.
 2. **Complete:** targeted tests and an actual CT031 ProbeB excerpt verified four-shank data, AP/LF dimensions, source-row checks, output placement, and cleanup.
-3. **Pending acceptance:** a full CatGT-only CT031 ProbeB run produced 18,920,680 AP frames and 1,576,724 LF frames. Use a fresh destination for the full local pilot with inspection enabled and review the bundle before cluster qualification.
+3. **Complete locally:** the full CT031 ProbeB run with inspection enabled produced 18,920,680 AP frames and 1,576,724 LF frames. See the local validation addendum below.
 
 Use memory maps and bounded chunks for waveform data and sample counters. Temporary staging and CatGT output are placed under the session's `ephys/derived`; confirm available destination space before a full-stream run. Process one complete probe at a time during the pilot to limit disk I/O.
 
@@ -45,7 +45,7 @@ Begin cluster work after local implementation and CT031 validation. Use the same
 
 ## README deliverable
 
-**Complete:** the [project README](../README.md) documents the editable workstation configuration, CLI alternatives, dry run, output and log locations, and the separate-argument CatGT launcher. Add a tested Slurm invocation only after cluster qualification.
+**Complete:** the [project README](../README.md) documents editable inspection outputs, CLI alternatives, dry run, output and log locations, and the separate-argument CatGT launcher. The full local bundle is ready for user review. Cluster qualification follows acceptance of that bundle.
 
 ## Orchestrator and worker assignments
 
@@ -70,7 +70,7 @@ Sol workers use `gpt-6.2-sol`. Luna workers use `gpt-6-luna` for bounded checks 
 
 ## Addendum CatGT inspection and channel-order consistency
 
-Produce the same inspection and Kilosort artifacts as the SpikeInterface route for each full-width NP2014 CatGT run. Use the verified zero-based AP binary column as the common index across AP, LF, and every saved channel-indexed artifact.
+Produce the same inspection and Kilosort artifacts as the SpikeInterface route for each full-width NP2014 CatGT run. Editable artifact switches control quality reports, probe layout, `chanMap.mat`, and waveform inspection. The README documents paths and preview/run commands. Use the verified zero-based AP binary column as the common index across AP, LF, and every saved channel-indexed artifact.
 
 ### Channel identity and workflow
 
@@ -115,3 +115,7 @@ Sol (`gpt-6.2-sol`) orchestrates the addendum. After plan approval, Sol starts o
 | Slurm dry run | Confirm the preview matches the intended recording, profile, destination, and artifacts. | **Luna** submits the dry run and reports the log. |
 | Slurm qualification | Review the excerpt comparison before the full run and review the final validation record. | **Sol** runs the matching excerpt and full probe with headless inspection. Compare artifact inventory, channel map, source spans, and quality labels for the excerpts. Record runtime and storage. |
 | README | Check the instructions against the verified runs. | **Luna** documents the editable ProbeB settings, per-shank QC, artifact locations, channel ordering, and tested Slurm invocation. |
+
+## Local ProbeB validation addendum
+
+The full CT031 ProbeB run used the fresh `inspection-addendum-full` label and completed in 277.448 seconds, using 15,744,265,049 bytes. It produced 18,920,680 AP frames and 1,576,724 LF frames, 384 consistent channel rows, and all eight inspection artifacts. The `[120000, 165001)` excerpt produced 45,001 AP and 3,751 LF frames in 5.110 seconds. The full local bundle is ready for user review. Slurm qualification follows acceptance of that bundle, and no Slurm execution is recorded here.

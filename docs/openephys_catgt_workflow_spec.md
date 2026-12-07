@@ -6,12 +6,12 @@ Produce CatGT-preprocessed AP and LF binary/metadata pairs from raw Open Ephys (
 
 ## Workflow in ephys_processing
 
-Use `ephys_processing` for configuration, inspection, staging, shell invocation, and output verification. The editable configuration selects CatGT by default and supplies the input paths, `CATGT_INSTALL_DIR` (directory containing the Linux `CatGT` binary), and native NP2014 metadata. The CLI supports `--catgt-input` or `--catgt-manifest`, `--catgt-install-dir`, and `--catgt-native-meta`; it defaults to metadata-only dry run and requires `--catgt-run` to process. Use the same entry point on the workstation and on Slurm. [Open Ephys entry point](../run_openephys_preprocessing.py) · [Launch conventions](../README.md#open-ephys-preprocessing)
+Use `ephys_processing` for configuration, inspection, staging, shell invocation, and output verification. The editable configuration selects CatGT by default and supplies the input paths, `CATGT_INSTALL_DIR` (directory containing the Linux `CatGT` binary), and native NP2014 metadata. Editable inspection switches control per-shank quality reports, probe layout, Kilosort map, and AP/LF metrics and plots; see the [README's CatGT instructions](../README.md#catgt-broadband-preprocessing). The CLI supports source inputs through `--catgt-input` or `--catgt-manifest`, plus `--catgt-install-dir` and `--catgt-native-meta`; it defaults to metadata-only dry run and requires `--catgt-run` to process. Use the same entry point on the workstation and on Slurm. [Open Ephys entry point](../run_openephys_preprocessing.py) · [Launch conventions](../README.md#open-ephys-preprocessing)
 
 1. **Check inputs and destinations.** Resolve each source stream and sidecar, verify its session root, and check destination collisions. The metadata-only dry run reports selected streams, profile, and planned destinations.
 2. **Inspect and stage.** Check channel order, geometry, sample rate, scaling, frame count, and acquisition counters. A gap or reset fails the input at its first discontinuity; the workflow does not split one input into multiple runs. Stage its full-bandwidth data as a broadband SpikeGLX pair in a temporary directory inside that session's `ephys/derived`.
 3. **Run CatGT.** `src/shell_scripts/run_catgt.sh` receives the CatGT binary path and each CatGT argument separately. It invokes an executable binary directly and falls back to `/lib64/ld-linux-x86-64.so.2` for a readable, non-executable lab binary. Capture the command, exit status, and CatGT log.
-4. **Verify and publish.** Independently read the AP and LF pairs, verify dimensions, calibration, metadata, and source-row correspondence, then publish flat pairs and `validation.json`. Temporary staging and unverified outputs are removed on completion. Record a per-input log under the shared `catgt/logs/` directory.
+4. **Verify, inspect, and publish.** Independently read the AP and LF pairs, verify dimensions, calibration, metadata, and source-row correspondence. When editable inspection switches enable reports, generate and verify the per-shank quality reports, probe layout, Kilosort map, and AP/LF metrics and plots against the same verified channel records. Then publish the pairs, `validation.json`, and enabled inspection artifacts together. Explicit source CLI runs publish only the AP/LF pairs and `validation.json`. Temporary staging and unverified outputs are removed on completion. Record a per-input log under the shared `catgt/logs/` directory.
 
 ## Input contract
 
@@ -136,6 +136,8 @@ Record the run's original row range as zero-based start-inclusive and stop-exclu
 ## Pilot deliverables
 
 For each successful input, deliver the four CatGT files and `validation.json` with measured voltage errors, output dimensions, source-row checks, any geometry warnings, and effective parameters. Keep per-input logs and report successes and failures in the batch summary.
+
+When inspection is enabled in editable settings, the verified inspection artifacts are published with the CatGT pairs. See the [README instructions](../README.md#catgt-broadband-preprocessing) and the [local ProbeB validation addendum](openephys_catgt_implementation_plan.md#local-probeb-validation-addendum).
 
 ## References
 

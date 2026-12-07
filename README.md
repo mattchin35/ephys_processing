@@ -50,13 +50,11 @@ workstation and the cluster. It replaces `preprocess_oe_hpc.py`; the old
    the log directory must already exist. Its only executable command invokes
    the same Python entry point through uv.
 
-For this legacy SpikeInterface workflow, `DRY_RUN = True` validates the
-selected session and prints a plan without creating processing outputs or
-reading signal samples. Set `DRY_RUN = False` to run processing. Validation
-checks input/probe metadata, planned output locations, existing output files,
-and required inspection inputs. It does not test filtering, signal quality,
-sampled AP ranges, available disk space, or guarantee future write access.
-`--help` only checks imports/argument parsing; run without it for validation.
+The editable launcher setting `DRY_RUN` defaults to `False`. Set it to `True`
+to validate the selected inputs and print a plan without processing signal
+samples or writing outputs. The preview does not test filtering, signal quality,
+available disk space, or guarantee future write access. `--help` only checks
+imports and argument parsing; run without it for validation.
 
 In this legacy SpikeInterface workflow, both commands default to `--stage all`:
 preprocessing followed by binary inspection. To run either stage separately,
@@ -82,25 +80,46 @@ inspection outputs; it does not run spike sorting.
 
 ### CatGT broadband preprocessing
 
-The entry point ships with `USE_CATGT = True`, `DRY_RUN = True`, and the full
-CT031 ProbeB source configured in editable constants at the top of
-`run_openephys_preprocessing.py`. The default `run_label` is `source-names` so
-this example has a destination distinct from the earlier ProbeB output. From
-the project root, run the no-argument command to inspect the plan:
+The entry point ships with `USE_CATGT = True` and a full CT031 ProbeB source
+configured in editable constants at the top of `run_openephys_preprocessing.py`.
+Its default `run_label` is `inspection`. From the project root, run the
+no-argument command to process the configured recording:
 
 ```bash
 uv run --locked run_openephys_preprocessing.py
 ```
 
-The default run validates the configured input and prints the plan without
-running CatGT. Inspect the paths and validation report, then set `DRY_RUN = False`
-in the Python file and rerun the identical command to process data. The
-editable configuration uses `CATGT_INSTALL_DIR`, the directory containing the
-lab `CatGT` executable, and `CATGT_NATIVE_META`, the native NP2014 AP metadata
-file. The repo's `src/shell_scripts/run_catgt.sh` receives the executable path
-and each CatGT argument as a separate argument. It runs executable binaries
-directly and uses the system Linux loader for a readable lab binary that lacks
-execute permission.
+Set `DRY_RUN = True` before running the same command to preview and validate
+the configured inputs without processing signal samples or writing outputs.
+The editable configuration uses `CATGT_INSTALL_DIR`, the directory containing
+the lab `CatGT` executable, and `CATGT_NATIVE_META`, the native NP2014 AP
+metadata file. The repo's `src/shell_scripts/run_catgt.sh` receives the
+executable path and each CatGT argument separately. It runs executable
+binaries directly and uses the system Linux loader for a readable lab binary
+that lacks execute permission.
+
+The editable artifact switches are `CATGT_WRITE_CHANNEL_QUALITY`,
+`CATGT_SAVE_PROBE_LAYOUT`, `CATGT_WRITE_CHANMAP`, and `CATGT_RUN_INSPECTION`.
+Channel quality uses the shared raw detector settings
+`CHANNEL_QUALITY_SEED`, `CHANNEL_QUALITY_NUM_RANDOM_CHUNKS`,
+`CHANNEL_QUALITY_CHUNK_DURATION_S`, `CHANNEL_QUALITY_OUTSIDE_LOCATION`, and
+`CHANNEL_QUALITY_DIRECTION`. Quality detection runs independently on each
+populated shank. Its CSV and JSON labels are aligned to the verified AP
+columns. AP and LF use one shared verified binary column order. The
+`validation.json` manifest records the source-to-acquisition permutation and
+the physical display-row-to-AP-column permutation used by inspection plots.
+
+Each input publishes to
+`<session>/ephys/derived/<sanitized-stream>/catgt/<recording-run>/`. The
+directory contains flat AP/LF binary and metadata pairs, `validation.json`,
+`channel_quality.csv` and `channel_quality.json`, `probe_layout.png`, and
+`chanMap.mat` when those artifact switches are enabled. With waveform
+inspection enabled, `inspection/metrics.pkl` and
+`inspection/ap_rms.png`, `inspection/lf_rms.png`, and
+`inspection/lf_psd.png` are also written. The metrics pickle contains AP/LF RMS
+in microvolts and LF PSD in microvolts squared per Hz. The plots arrange
+channels by physical probe position while preserving the AP-column mapping in
+the manifest.
 
 Edit `CATGT_INPUTS` for the recordings to process. Add one dictionary per
 probe/input, with `binary` set to that probe's full `continuous.dat` path.
@@ -110,15 +129,26 @@ selection when needed. `rows` optionally selects a zero-based half-open source
 frame interval `(start, stop)`; omit it to process the full file. Each input
 must be one contiguous run: a sample-counter gap or reset fails that input and
 reports the first discontinuity row and adjacent counter values. Set an
-optional `run_label` to distinguish runs or excerpts; use a fresh label when
-repeating a run so output destinations do not collide.
+optional `run_label` to distinguish runs or excerpts; use a fresh label for
+every repeat because existing destinations are preserved and never replaced.
 
-Alternatively, the CLI accepts repeatable `--catgt-input` or
-`--catgt-manifest`, plus `--catgt-install-dir DIR` and
-`--catgt-native-meta FILE`. These options select a metadata-only dry run;
-`--catgt-run` starts processing. The manifest supports row selections and
-path overrides. CatGT is an external dependency installed separately.
-Cluster use is pending qualification.
+Alternatively, provide only the source and reference pair through repeatable
+`--catgt-input` or `--catgt-manifest`, together with `--catgt-install-dir DIR`
+and `--catgt-native-meta FILE`. Explicit source CLI runs publish only the AP/LF
+pairs and `validation.json`. To generate inspection artifacts, use the editable
+entry point settings above. CLI inputs default to metadata-only preview, and
+`--catgt-run` starts processing. The manifest supports row selections and path
+overrides. CatGT is an external dependency installed separately.
+
+The full local CT031 ProbeB pilot completed with inspection enabled using a
+fresh `inspection-addendum-full` label: 18,920,680 AP frames and 1,576,724 LF
+frames, with 384 consistent channel rows and all eight inspection artifacts.
+The `[120000, 165001)` excerpt produced 45,001 AP and 3,751 LF frames in
+5.110 seconds; the full run took 277.448 seconds and used 15,744,265,049 bytes.
+The full local bundle is ready for user review. Slurm qualification follows
+acceptance of that bundle. See the
+[CatGT implementation plan](docs/openephys_catgt_implementation_plan.md#local-probeb-validation-addendum)
+for the validation record.
 
 The supported scope is 30 kHz NP2014 broadband data with 384 saved neural
 channels, no SY column, and an external probe reference. See the
@@ -132,7 +162,7 @@ temporary CatGT output use a temporary directory inside that session's
 collisions. A batch continues after an input fails and returns a nonzero exit
 status if any input failed.
 
-To return to the legacy SpikeInterface workflow, set `USE_CATGT = False` at
+To use the legacy SpikeInterface workflow instead, set `USE_CATGT = False` at
 the top of the Python file, then follow the legacy steps above.
 
 Project Organization

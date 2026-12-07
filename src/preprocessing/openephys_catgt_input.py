@@ -19,6 +19,7 @@ from src.SpikeGLX_Datafile_Tools.Python.DemoReadSGLXData.readSGLX import readMet
 CHANNEL_COUNT = 384
 SAMPLE_RATE_HZ = 30_000
 ELECTRODES_PER_SHANK = 1280
+SHANK_PITCH_UM = 250
 DTYPE = np.dtype("<i2")
 FRAME_BYTES = CHANNEL_COUNT * DTYPE.itemsize
 COUNTER_CHUNK_ROWS = 1_000_000
@@ -49,12 +50,14 @@ class InputSpec:
 class Channel:
     """Verified NP2014 channel with zero-based channel, source column and site IDs.
 
-    x_um and y_um are shank-local geometry in micrometers. gain_uv is the
-    Open Ephys scale in microvolts per stored count.
+    source_channel_id is the str channel name recorded in structure.oebin.
+    x_um is shank-local and y_um starts at the lowest electrode row, both
+    in micrometers. gain_uv is the Open Ephys scale in microvolts per count.
     """
 
     acquisition_channel: int
     source_column: int
+    source_channel_id: str
     shank: int
     local_electrode: int
     bank: int
@@ -360,14 +363,22 @@ def _inspect_channels(settings: Path, stream: dict) -> tuple[ET.Element, tuple[C
 
 
 def _read_channel(entry: dict, column: int, key: str, maps: dict, contact_ids: dict) -> Channel:
-    """Cross-check one saved column against its XML maps and canonical electrode ID."""
+    """Return a Channel after matching a saved OEBIN entry to its XML electrode.
+
+    entry describes zero-based binary column `column`. `key` is the acquisition
+    channel's XML name. `maps` and `contact_ids` provide XML settings and the
+    ProbeInterface electrode IDs by that name.
+    """
+    source_channel_id = entry["channel_name"]
+    if not isinstance(source_channel_id, str) or not source_channel_id:
+        raise ValueError(f"Missing Open Ephys channel name for saved column {column}")
     channel = re.fullmatch(r"CH(\d+)", key)
     if channel is None or key not in contact_ids or any(key not in table for table in maps.values()):
         raise ValueError(f"Cannot associate saved column {column} with electrode channel {key!r}")
     bank, shank = (int(item) for item in maps["CHANNELS"][key].split(":"))
     global_electrode = int(maps["ELECTRODE_INDEX"][key])
     electrode_shank, electrode = divmod(global_electrode, ELECTRODES_PER_SHANK)
-    x_um = float(maps["ELECTRODE_XPOS"][key]) - shank * 250
+    x_um = float(maps["ELECTRODE_XPOS"][key]) - shank * SHANK_PITCH_UM
     y_um = float(maps["ELECTRODE_YPOS"][key])
     sidecar = {field["identifier"]: field["value"] for field in entry["channel_metadata"]}
     if (shank != electrode_shank or not 0 <= shank < 4 or bank != electrode // CHANNEL_COUNT
@@ -381,7 +392,10 @@ def _read_channel(entry: dict, column: int, key: str, maps: dict, contact_ids: d
             or entry.get("units") != "uV" or not np.isfinite(gain) or gain <= 0
             or float(entry.get("offset", 0)) != 0):
         raise ValueError(f"Invalid neural channel calibration for {key}")
-    return Channel(int(channel[1]), column, shank, electrode, bank, 0, x_um, y_um, gain)
+    return Channel(
+        acquisition_channel=int(channel[1]), source_column=column, source_channel_id=source_channel_id,
+        shank=shank, local_electrode=electrode, bank=bank, reference=0, x_um=x_um, y_um=y_um, gain_uv=gain,
+    )
 
 
 def _build_metadata(native_path: Path, probe: ET.Element, channels: tuple[Channel, ...]) -> tuple:
