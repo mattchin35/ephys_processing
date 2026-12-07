@@ -1,9 +1,11 @@
-"""Contract tests for CT031-style Open Ephys input and CatGT publication."""
+"""Contract tests for CT031-style Open Ephys input, inspection, and publication."""
 
+import csv
 import importlib
 import json
 import os
 from pathlib import Path
+import pickle
 import re
 import subprocess
 import sys
@@ -83,6 +85,7 @@ def make_source(tmp_path):
         source_order=None,
         gain=OE_GAIN,
         codes=None,
+        sites=None,
         mismatch=False,
         malformed=False,
     ):
@@ -90,13 +93,18 @@ def make_source(tmp_path):
 
         session_name is a str. counters is a 1-D int64 acquisition-sample array.
         source_order permutes the 384 zero-based acquisition columns in the file.
-        gain is uV per source count. codes optionally supplies counts in acquisition order.
+        gain is uV per source count, scalar or a length-384 vector in acquisition order.
+        codes optionally supplies counts in acquisition order. sites optionally supplies
+        384 (zero-based shank, electrode, x in um, y in um) tuples in acquisition order.
         mismatch changes a sidecar site ID. malformed adds one partial-frame byte.
         """
         if counters is None:
             counters = np.arange(1000, 1037, dtype=np.int64)
         if source_order is None:
             source_order = np.arange(CHANNEL_COUNT)
+        if sites is None:
+            sites = probe_sites()
+        gains = np.broadcast_to(gain, (CHANNEL_COUNT,)).tolist()
         if codes is None:
             codes = (np.arange(counters.size)[:, None] * 31 + np.arange(CHANNEL_COUNT))
             codes = (codes % 1001 - 500).astype("<i2")
@@ -133,17 +141,18 @@ def make_source(tmp_path):
             for name in ("CHANNELS", "ELECTRODE_INDEX", "ELECTRODE_XPOS", "ELECTRODE_YPOS")
         }
         channels = {}
-        for channel, (shank, electrode, x, y) in enumerate(probe_sites()):
+        for channel, (shank, electrode, x, y) in enumerate(sites):
             name = f"CH{channel}"
             global_electrode = shank * 1280 + electrode
-            for tag, value in zip(maps, (f"0:{shank}", global_electrode, x + shank * 250, y)):
+            bank = electrode // CHANNEL_COUNT
+            for tag, value in zip(maps, (f"{bank}:{shank}", global_electrode, x + shank * 250, y)):
                 maps[tag].set(name, str(value))
             channels[channel] = {
                 "channel_name": name,
                 "description": "Neuropixels electrode",
                 "identifier": "neuropixels.electrode",
                 "history": "Neuropix-PXI -> Record Node",
-                "bit_volts": gain,
+                "bit_volts": gains[channel],
                 "units": "uV",
                 "type": 0,
                 "channel_metadata": [{
@@ -440,6 +449,9 @@ def test_no_argument_settings_dispatch_catgt(
     good, _ = make_source("good")
     bad, _ = make_source("bad", malformed=True)
     monkeypatch.setattr(configured_launcher, "DRY_RUN", dry_run)
+    for setting in ("CATGT_WRITE_CHANNEL_QUALITY", "CATGT_SAVE_PROBE_LAYOUT",
+                    "CATGT_WRITE_CHANMAP", "CATGT_RUN_INSPECTION"):
+        monkeypatch.setattr(configured_launcher, setting, False, raising=False)
     monkeypatch.setattr(configured_launcher, "CATGT_INPUTS", [
         {"binary": str(bad)},
         {
@@ -528,7 +540,11 @@ def test_lab_catgt_no_sy_pass_through_and_profile(
     codes = np.zeros((counters.size, CHANNEL_COUNT), dtype="<i2")
     codes[:, 0] = np.rint(40 * np.sin(2 * np.pi * 10 * time_s)).astype("<i2")
     codes[:, 383] = np.rint(40 * np.sin(2 * np.pi * 1000 * time_s)).astype("<i2")
-    binary, _ = make_source("tones", counters=counters, gain=NATIVE_GAIN, codes=codes)
+    # This permutation puts the known tones far from their final AP/LF columns.
+    source_order = np.random.default_rng(45).permutation(CHANNEL_COUNT)
+    binary, _ = make_source(
+        "tones", counters=counters, gain=NATIVE_GAIN, codes=codes, source_order=source_order,
+    )
     spec = input_api.InputSpec(binary, rows=(1, counters.size))
     recording = input_api.inspect_input(spec, native_meta)
     span = input_api.validate_contiguous_span(recording)
@@ -574,6 +590,15 @@ def test_lab_catgt_no_sy_pass_through_and_profile(
     assert np.std(ap[383, 9000:-9000]) > 1
     assert np.std(lf[0, 750:-750]) > 1
 
+    # A second pair verifies the passbands and column identity independently of metadata.
+    for data, rate, column, frequency, margin in (
+        (ap, ap_rate, 383, 1000, 9000), (lf, lf_rate, 0, 10, 750),
+    ):
+        inside = data[column, margin:-margin].astype(float)
+        frequencies = np.fft.rfftfreq(inside.size, 1 / rate)
+        peak_hz = frequencies[1 + np.argmax(np.abs(np.fft.rfft(inside))[1:])]
+        assert abs(peak_hz - frequency) <= rate / inside.size
+
     other, _ = make_source("other", counters=counters, gain=NATIVE_GAIN, codes=codes)
     repeat = input_api.InputSpec(binary, rows=spec.rows, run_label="repeat")
     process([repeat, input_api.InputSpec(other)])
@@ -582,3 +607,442 @@ def test_lab_catgt_no_sy_pass_through_and_profile(
     repeat_lf, = destination.rglob("*_tcat.imec0.lf.bin")
     assert repeat_ap.read_bytes() == ap_path.read_bytes()
     assert repeat_lf.read_bytes() == lf_path.read_bytes()
+
+    validation = read_validation(recording.destination)
+    for ap_column in (0, 383):
+        channel = validation["channels"][ap_column]
+        assert channel["ap_column"] == ap_column
+        assert channel["source_column"] == int(np.argsort(source_order)[ap_column])
+        assert channel["source_channel_id"] == f"CH{ap_column}"
+
+
+def inspection_options(**kwargs):
+    """Return CatGT InspectionOptions from bool toggles and optional numeric QC settings."""
+    module = importlib.import_module("src.preprocessing.openephys_catgt_inspection")
+    return module.InspectionOptions(**kwargs)
+
+
+def read_validation(destination):
+    """Return the decoded manifest dict from a CatGT run directory Path."""
+    return json.loads((destination / "validation.json").read_text(encoding="utf-8"))
+
+
+def test_published_channel_rows_and_binary_metadata(
+    input_api, run_batch, make_source, install_dir, native_meta,
+):
+    """Verify the baseline manifest, source identities, gains, and both final metadata paths."""
+    from src.preprocessing.preprocess_io import read_binary
+
+    saved_order = np.random.default_rng(51).permutation(CHANNEL_COUNT)
+    gains = OE_GAIN + np.arange(CHANNEL_COUNT) / 10000
+    binary, codes = make_source("mapping", source_order=saved_order, gain=gains)
+    spec = input_api.InputSpec(binary, rows=(3, 35))
+    result = run_batch([spec], install_dir=install_dir, native_meta=native_meta)
+    assert result["failed"] == 0, result
+    destination = Path(result["inputs"][0]["destination"])
+    validation = read_validation(destination)
+    assert validation["validation_version"] == 3
+
+    source_columns = np.argsort(saved_order)
+    channels = validation["channels"]
+    assert len(channels) == CHANNEL_COUNT
+    for ap_column, (shank, electrode, x, y) in enumerate(probe_sites()):
+        row = channels[ap_column]
+        expected = {
+            "ap_column": ap_column, "source_column": source_columns[ap_column],
+            "source_channel_id": f"CH{ap_column}", "acquisition_channel": ap_column,
+            "shank": shank, "electrode": electrode, "bank": 0, "x_shank_um": x,
+            "x_probe_um": x + 250 * shank, "y_um": y,
+        }
+        assert {key: row[key] for key in expected} == expected
+        assert row["source_gain_uv_per_count"] == pytest.approx(gains[ap_column])
+        for band in ("ap", "lf"):
+            assert row[f"{band}_gain_uv_per_count"] == pytest.approx(NATIVE_GAIN)
+
+    expected_counts = np.rint(codes[3:35] * gains / NATIVE_GAIN).T
+    for band, stride in (("ap", 1), ("lf", 12)):
+        pair = validation["outputs"][band]
+        output_path = destination / pair["binary"]
+        assert destination / pair["metadata"] == output_path.with_suffix(".meta")
+        traces, metadata, rate, _ = read_binary(output_path)
+        assert Path(metadata["fileName"]) == output_path
+        assert rate == SAMPLE_RATE // stride
+        np.testing.assert_array_equal(traces, expected_counts[:, ::stride])
+        assert re.findall(r"\(([^()]*)\)", metadata["snsGeomMap"])[1:] == [
+            f"{shank}:{x}:{y}:1" for shank, _, x, y in probe_sites()
+        ]
+
+
+def test_quality_detector_runs_per_populated_shank(
+    input_api, run_batch, make_source, install_dir, native_meta, monkeypatch,
+):
+    """Check source excerpts, distinct gains and labels, and merge by saved-column identity."""
+    import spikeinterface.preprocessing as spre
+
+    sites = [
+        (shank, electrode, 27 + 32 * (electrode % 2), 15 * (electrode // 2))
+        for electrode in range(CHANNEL_COUNT // 2)
+        for shank in (3, 1)
+    ]
+    source_order = np.random.default_rng(52).permutation(CHANNEL_COUNT)
+    gains = OE_GAIN + np.arange(CHANNEL_COUNT) / 10000
+    counters = np.arange(1350, dtype=np.int64)
+    binary, codes = make_source(
+        "quality", source_order=source_order, gain=gains, sites=sites, counters=counters,
+    )
+    spec = input_api.InputSpec(binary, rows=(15, 1260))
+    calls = []
+    expected_labels = {1: "dead", 3: "out"}
+
+    def detect(recording, **kwargs):
+        """Inspect a shank BaseRecording and return its saved-column IDs and 1-D labels."""
+        ids = np.asarray(recording.channel_ids)
+        assert np.issubdtype(ids.dtype, np.integer)
+        assert len(set(ids)) == len(ids) == CHANNEL_COUNT // 2
+        acquisition = source_order[ids]
+        shank, = {sites[column][0] for column in acquisition}
+        calls.append(shank)
+        assert recording.get_sampling_frequency() == SAMPLE_RATE
+        assert recording.get_num_frames() == 1245
+        assert kwargs["method"] == "coherence+psd"
+        assert kwargs["seed"] == 117
+        assert kwargs["num_random_chunks"] == 3
+        assert kwargs["chunk_duration_s"] == 0.02
+        np.testing.assert_allclose(recording.get_channel_gains(), gains[acquisition])
+        np.testing.assert_array_equal(recording.get_traces(), codes[15:1260, acquisition])
+        return ids, np.full(ids.shape, expected_labels[shank])
+
+    monkeypatch.setattr(spre, "detect_bad_channels", detect)
+    options = inspection_options(
+        probe_layout=False, chanmap=False, waveform=False, quality_seed=117,
+        quality_num_random_chunks=3, quality_chunk_duration_s=0.02,
+    )
+    result = run_batch([spec], install_dir=install_dir, native_meta=native_meta, inspection=options)
+    assert result["failed"] == 0, result
+    assert sorted(calls) == [1, 3]
+    destination = Path(result["inputs"][0]["destination"])
+    artifacts = read_validation(destination)["inspection"]["artifacts"]
+    assert artifacts == {"quality_csv": "channel_quality.csv", "quality_json": "channel_quality.json"}
+    quality = json.loads((destination / artifacts["quality_json"]).read_text(encoding="utf-8"))
+    with (destination / artifacts["quality_csv"]).open(newline="", encoding="utf-8") as stream:
+        csv_rows = list(csv.DictReader(stream))
+    assert quality["seed"] == 117
+    assert quality["num_random_chunks"] == 3
+    assert quality["chunk_duration_s"] == 0.02
+    assert quality["counts"] == {"dead": 192, "out": 192}
+    assert len(quality["channels"]) == len(csv_rows) == CHANNEL_COUNT
+    for column, (row, csv_row) in enumerate(zip(quality["channels"], csv_rows)):
+        shank, _, x, y = sites[column]
+        assert row["ap_column"] == column
+        assert row["source_column"] == int(np.flatnonzero(source_order == column)[0])
+        assert row["source_channel_id"] == f"CH{column}"
+        assert row["shank"] == shank
+        assert row["label"] == expected_labels[shank]
+        assert row["inside_brain"] is (shank != 3)
+        assert row["x_um"] == x + shank * 250
+        assert row["y_um"] == y
+        for key in ("ap_column", "source_column", "source_channel_id", "channel_id",
+                    "shank", "label", "inside_brain", "x_um", "y_um"):
+            assert csv_row[key] == str(row[key])
+        assert csv_row["is_good"] == "False"
+
+
+def test_quality_labels_are_independent_of_other_shank_waveforms(
+    input_api, run_batch, make_source, install_dir, native_meta,
+):
+    """Run SpikeInterface and compare an unchanged shank after changing another shank's traces."""
+    shanks = np.array([site[0] for site in probe_sites()])
+    generator = np.random.default_rng(2026)
+    counters = np.arange(8100, dtype=np.int64)
+    correlated = generator.normal(0, 60, size=(counters.size, 4))[:, shanks]
+    noise = generator.normal(0, 30, size=(counters.size, CHANNEL_COUNT))
+    codes = np.rint(correlated + noise).astype("<i2")
+    codes[:, 383] = 0
+    changed = codes.copy()
+    changed[:, shanks == 2] = np.rint(noise[:, shanks == 2] * 3).astype("<i2")
+    source_order = generator.permutation(CHANNEL_COUNT)
+    baseline, _ = make_source("unchanged", counters=counters, codes=codes, source_order=source_order)
+    modified, _ = make_source("changed", counters=counters, codes=changed, source_order=source_order)
+    specs = [input_api.InputSpec(path, rows=(25, 8020)) for path in (baseline, modified)]
+    result = run_batch(
+        specs, install_dir=install_dir, native_meta=native_meta,
+        inspection=inspection_options(probe_layout=False, chanmap=False, waveform=False,
+                                      quality_seed=123, quality_num_random_chunks=2,
+                                      quality_chunk_duration_s=0.1),
+    )
+    assert result["failed"] == 0, result
+    labels = []
+    for item in result["inputs"]:
+        report = Path(item["destination"]) / "channel_quality.json"
+        channels = json.loads(report.read_text(encoding="utf-8"))["channels"]
+        labels.append({row["ap_column"]: row["label"] for row in channels if row["shank"] == 0})
+    assert len(labels[0]) == 96
+    assert labels[0][383] == "dead"
+    assert labels[1] == labels[0]
+
+
+def test_inspection_bundle_readback_and_binary_parity(
+    input_api, run_batch, make_source, install_dir, native_meta,
+):
+    """Reopen Kilosort, plots, and calibrated metrics and compare AP/LF pairs across options."""
+    from matplotlib.image import imread
+    from scipy.io import loadmat
+    from scipy.signal import welch
+    from src.preprocessing.preprocess_io import read_binary
+
+    counters = np.arange(31000, dtype=np.int64)
+    saved_order = np.random.default_rng(179).permutation(CHANNEL_COUNT)
+    binary, codes = make_source("bundle", counters=counters, source_order=saved_order)
+    start, stop = 11, counters.size - 2
+    plain = input_api.InputSpec(binary, rows=(start, stop), run_label="plain")
+    inspected = input_api.InputSpec(binary, rows=(start, stop), run_label="inspected")
+    both = []
+    for spec, inspection in ((plain, None), (inspected, inspection_options(quality=False))):
+        result = run_batch(
+            [spec], install_dir=install_dir, native_meta=native_meta, inspection=inspection,
+        )
+        assert result["failed"] == 0, result
+        both.append(Path(result["inputs"][0]["destination"]))
+    plain_destination, destination = both
+    plain_validation, validation = [read_validation(directory) for directory in both]
+    assert plain_validation["channels"] == validation["channels"]
+    pairs = {}
+    for band in ("ap", "lf"):
+        plain_path = plain_destination / plain_validation["outputs"][band]["binary"]
+        path = destination / validation["outputs"][band]["binary"]
+        assert path.read_bytes() == plain_path.read_bytes()
+        traces, metadata, rate, shape = read_binary(path)
+        _, plain_metadata, plain_rate, plain_shape = read_binary(plain_path)
+        for fields, binary_path in ((metadata, path), (plain_metadata, plain_path)):
+            assert Path(fields["fileName"]) == binary_path
+        run_specific = {"fileName", "fileCreateTime", "fileCreateTime_original"}
+        assert {key: value for key, value in metadata.items() if key not in run_specific} == {
+            key: value for key, value in plain_metadata.items() if key not in run_specific
+        }
+        assert (rate, shape) == (plain_rate, plain_shape)
+        pairs[band] = (traces, rate)
+
+    inspection = validation["inspection"]
+    artifacts = inspection["artifacts"]
+    assert {key: artifacts[key] for key in ("chanmap", "probe_layout")} == {
+        "chanmap": "chanMap.mat", "probe_layout": "probe_layout.png",
+    }
+    assert not (destination / "channel_quality.csv").exists()
+    assert not (destination / "channel_quality.json").exists()
+    assert "quality_csv" not in artifacts and "quality_json" not in artifacts
+    sites = probe_sites()
+    display_order = sorted(range(CHANNEL_COUNT), key=lambda col: (sites[col][0], sites[col][3], sites[col][2], col))
+    assert inspection["display_row_to_ap_column"] == display_order
+    channel_map = loadmat(destination / artifacts["chanmap"], squeeze_me=True)
+    np.testing.assert_array_equal(channel_map["chanMap0ind"], np.arange(CHANNEL_COUNT))
+    np.testing.assert_array_equal(channel_map["chanMap"], np.arange(1, CHANNEL_COUNT + 1))
+    np.testing.assert_array_equal(channel_map["connected"], np.ones(CHANNEL_COUNT))
+    np.testing.assert_array_equal(channel_map["xcoords"], [x + 250 * shank for shank, _, x, _ in sites])
+    np.testing.assert_array_equal(channel_map["ycoords"], [y for _, _, _, y in sites])
+    np.testing.assert_array_equal(channel_map["kcoords"], [shank + 1 for shank, _, _, _ in sites])
+    assert channel_map["fs"] == SAMPLE_RATE
+    for name in ("probe_layout", "ap_rms_plot", "lf_rms_plot", "lf_psd_plot"):
+        image = imread(destination / artifacts[name])
+        assert image.ndim == 3
+        assert np.ptp(image) > 0
+
+    metrics_path = Path(artifacts["metrics"])
+    assert metrics_path.parent == Path("inspection")
+    with (destination / metrics_path).open("rb") as stream:
+        metrics = pickle.load(stream)
+    np.testing.assert_array_equal(metrics["channel_ids"], np.arange(CHANNEL_COUNT))
+    for band in ("ap", "lf"):
+        data, rate = pairs[band]
+        rms = metrics[f"{band}_rms"]
+        assert rms["band"] == band and rms["units"] == "uV"
+        assert rms["values"].shape == (CHANNEL_COUNT, 1)
+        np.testing.assert_array_equal(rms["times_s"], [0])
+        stride = 1 if band == "ap" else 12
+        native_counts = np.rint(codes[start:stop:stride][:rate] * OE_GAIN / NATIVE_GAIN)
+        np.testing.assert_array_equal(data[:, :rate], native_counts.T)
+        expected = NATIVE_GAIN * np.sqrt(np.mean(native_counts**2, axis=0))
+        np.testing.assert_allclose(rms["values"][:, 0], expected, rtol=1e-6)
+    psd = metrics["lf_psd"]
+    assert psd["band"] == "lf" and psd["units"] == "uV^2/Hz"
+    assert psd["values"].shape == (CHANNEL_COUNT, 513)
+    lf, rate = pairs["lf"]
+    selected = [0, 53, 383]
+    frequency, expected = welch(lf[selected].astype(float) * NATIVE_GAIN, fs=rate, nperseg=1024, axis=1)
+    np.testing.assert_array_equal(psd["frequencies_hz"], frequency)
+    np.testing.assert_allclose(psd["values"][selected], expected, rtol=1e-5, atol=1e-9)
+
+
+@pytest.mark.parametrize("defect", ["unsupported", "missing", "duplicate", "extra"])
+def test_bad_quality_result_fails_with_shank_and_continues_batch(
+    input_api, run_batch, make_source, install_dir, native_meta, monkeypatch, defect,
+):
+    """Reject unsupported detector data or invalid returned identity and publish the next input."""
+    import spikeinterface.preprocessing as spre
+
+    counters = np.arange(1350, dtype=np.int64)
+    broken, _ = make_source("invalid-quality", counters=counters)
+    good, _ = make_source("valid-quality", counters=counters)
+    sites = probe_sites()
+    first_input = True
+
+    def detect(recording, **kwargs):
+        """Return (non-good integer IDs, one label per channel) or a selected fault."""
+        nonlocal first_input
+        ids = np.asarray(recording.channel_ids)
+        good_labels = np.full(ids.shape, "good")
+        shank, = {sites[column][0] for column in ids}
+        if shank != 2 or not first_input:
+            return ids[:0], good_labels
+        first_input = False
+        if defect == "unsupported":
+            raise ValueError("unsupported synthetic detector input")
+        labels = np.full(ids.shape, "dead")
+        if defect == "missing":
+            return ids[:-1], labels[:-1]
+        if defect == "duplicate":
+            return np.r_[ids[:-1], ids[0]], labels
+        return np.r_[ids, 500], labels
+
+    monkeypatch.setattr(spre, "detect_bad_channels", detect)
+    options = inspection_options(probe_layout=False, chanmap=False, waveform=False,
+                                 quality_chunk_duration_s=0.02)
+    result = run_batch([input_api.InputSpec(path) for path in (broken, good)],
+                       install_dir=install_dir, native_meta=native_meta, inspection=options)
+    failed, published = assert_failed_input_did_not_publish(result)
+    assert re.search(r"(?i)shank\D*2\b", failed["error"])
+    assert re.search(r"(?i)unsupported|channel|label|identit", failed["error"])
+    assert (published / "channel_quality.json").is_file()
+
+
+@pytest.mark.parametrize(("band", "field", "error_term"), [
+    ("ap", "~snsGeomMap", "snsGeomMap|geometry|site"),
+    ("lf", "~snsChanMap", "snsChanMap|channel|identit"),
+])
+def test_rejects_swapped_output_channel_metadata(
+    input_api, run_batch, make_source, install_dir, native_meta, monkeypatch, band, field, error_term,
+):
+    """Swap two SpikeGLX metadata rows and verify failure, logging, and batch continuation."""
+    broken, _ = make_source("bad-pair")
+    good, _ = make_source("good-pair")
+    original_run = subprocess.run
+
+    def run_and_swap(command, *args, **kwargs):
+        """Return the original subprocess result after corrupting the first run's metadata."""
+        process = original_run(command, *args, **kwargs)
+        work = kwargs.get("cwd")
+        if not work or "bad-pair" not in Path(work).parts or process.returncode:
+            return process
+        output, = (Path(work) / "output").rglob(f"*.{band}.meta")
+        text = output.read_text(encoding="ascii")
+        line, = [line for line in text.splitlines() if line.startswith(field + "=")]
+        entries = re.findall(r"\([^()]*\)", line)
+        entries[1], entries[2] = entries[2], entries[1]
+        output.write_text(text.replace(line, f"{field}={''.join(entries)}"), encoding="ascii")
+        return process
+
+    monkeypatch.setattr(subprocess, "run", run_and_swap)
+    result = run_batch([input_api.InputSpec(path) for path in (broken, good)],
+                       install_dir=install_dir, native_meta=native_meta)
+    failed, published = assert_failed_input_did_not_publish(result)
+    assert re.search(error_term, failed["error"], flags=re.IGNORECASE)
+    assert (published / "validation.json").is_file()
+
+
+@pytest.mark.parametrize("defect", ["write_failure", "invalid_indices"])
+def test_invalid_chanmap_prevents_atomic_publication(
+    input_api, run_batch, make_source, install_dir, native_meta, monkeypatch, defect,
+):
+    """Exercise a report writer exception and a written map with swapped AP indices."""
+    from scipy.io import loadmat, savemat
+    from src.preprocessing import preprocess_openephys as legacy
+
+    broken, _ = make_source("bad-report")
+    good, _ = make_source("good-report")
+    original_writer = legacy.write_kilosort_chanmap
+    module = importlib.import_module("src.preprocessing.openephys_catgt_inspection")
+    options = module.InspectionOptions(quality=False, probe_layout=False, waveform=False)
+
+    def damaged_writer(recording, output_file, **kwargs):
+        """Return the map Path, corrupting its zero-based channel vector for the first input."""
+        if defect == "write_failure" and "bad-report" in Path(output_file).parts:
+            raise OSError("chanMap synthetic write failure")
+        path = original_writer(recording, output_file, **kwargs)
+        if "bad-report" in path.parts:
+            variables = {key: value for key, value in loadmat(path).items() if not key.startswith("_")}
+            variables["chanMap0ind"][[0, 383]] = variables["chanMap0ind"][[383, 0]]
+            savemat(path, variables)
+        return path
+
+    monkeypatch.setattr(legacy, "write_kilosort_chanmap", damaged_writer)
+    if getattr(module, "write_kilosort_chanmap", None) is original_writer:
+        monkeypatch.setattr(module, "write_kilosort_chanmap", damaged_writer)
+    result = run_batch([input_api.InputSpec(path) for path in (broken, good)],
+                       install_dir=install_dir, native_meta=native_meta, inspection=options)
+    failed, published = assert_failed_input_did_not_publish(result)
+    assert re.search(r"(?i)chanmap|kilosort", failed["error"])
+    assert (published / "chanMap.mat").is_file()
+
+
+def assert_failed_input_did_not_publish(result):
+    """Check a two-input batch dict and return the failure dict and successful run Path."""
+    assert result["failed"] == 1, result
+    failed, succeeded = result["inputs"]
+    assert [failed["status"], succeeded["status"]] == ["failed", "success"], result
+    destination = Path(failed["destination"])
+    published = Path(succeeded["destination"])
+    assert not destination.exists()
+    assert failed["error"] in Path(failed["log_path"]).read_text(encoding="utf-8")
+    for path in (destination, published):
+        assert not list(path.parents[2].glob(".catgt-*"))
+    return failed, published
+
+
+def test_editable_defaults_preview_and_publish_inspection(
+    configured_launcher, make_source, monkeypatch, capsys,
+):
+    """Verify editable inspection defaults, dry-run side effects, publishing, and collisions."""
+    import spikeinterface.preprocessing as spre
+
+    counts = np.arange(13000, dtype=np.int64)
+    binary, _ = make_source("editable-inspection", counters=counts)
+    monkeypatch.setattr(configured_launcher, "CATGT_INPUTS", [{"binary": binary, "rows": (5, 12995)}])
+    original_memmap = np.memmap
+
+    def reject_source_read(filename, *args, **kwargs):
+        """Accept memmap arguments but disallow mapping the source continuous file."""
+        if isinstance(filename, (str, bytes, Path)):
+            assert Path(os.fsdecode(filename)) != binary, "dry run mapped the waveform file"
+        return original_memmap(filename, *args, **kwargs)
+
+    with monkeypatch.context() as preview:
+        preview.setattr(np, "memmap", reject_source_read)
+        result = configured_launcher.main([])
+    assert result["failed"] == 0, result
+    destination = Path(result["inputs"][0]["destination"])
+    assert not destination.parents[2].exists()
+    preview_text = capsys.readouterr().out
+    expected = ("chanMap.mat", "probe_layout.png", "channel_quality.csv", "channel_quality.json")
+    assert all(name in preview_text for name in expected)
+    assert "rms" in preview_text.lower() and "psd" in preview_text.lower()
+
+    def detect_clean(recording, **kwargs):
+        """Return no bad IDs and a per-channel good label for a SpikeInterface recording."""
+        ids = np.asarray(recording.channel_ids)
+        return ids[:0], np.full(ids.shape, "good")
+
+    monkeypatch.setattr(spre, "detect_bad_channels", detect_clean)
+    monkeypatch.setattr(configured_launcher, "DRY_RUN", False)
+    result = configured_launcher.main([])
+    assert result["failed"] == 0, result
+    assert all((destination / name).is_file() for name in expected)
+    assert set(read_validation(destination)["inspection"]["artifacts"]) >= {
+        "ap_rms_plot", "lf_rms_plot", "lf_psd_plot", "metrics",
+    }
+
+    marker = destination / "existing.txt"
+    marker.write_text("keep", encoding="ascii")
+    original_manifest = (destination / "validation.json").read_bytes()
+    result = configured_launcher.main([])
+    assert result["failed"] == 1
+    assert marker.read_text(encoding="ascii") == "keep"
+    assert (destination / "validation.json").read_bytes() == original_manifest
