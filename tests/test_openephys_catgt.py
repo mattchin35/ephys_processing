@@ -364,6 +364,100 @@ def test_cli_dry_run_default_and_partial_failure_exit(make_source, wrapper, nati
 
 
 @pytest.fixture
+def configured_launcher(monkeypatch, wrapper, native_meta, tmp_path):
+    """Return the launcher module with CatGT settings pointing only to fixture paths."""
+    launcher = importlib.import_module("run_openephys_preprocessing")
+    for setting, value in {
+        "USE_CATGT": True,
+        "DRY_RUN": True,
+        "CATGT_INPUTS": [],
+        "CATGT_WRAPPER": wrapper,
+        "CATGT_NATIVE_META": native_meta,
+        "CATGT_SCRATCH": tmp_path / "scratch",
+    }.items():
+        monkeypatch.setattr(launcher, setting, value, raising=False)
+
+    def unexpected_legacy_workflow(stage):
+        """Raise for any str workflow stage if CatGT settings were ignored."""
+        pytest.fail(f"CatGT settings unexpectedly selected the legacy {stage} stage")
+
+    monkeypatch.setattr(launcher, "validate_workflow_configuration", unexpected_legacy_workflow)
+    monkeypatch.setattr(launcher, "run_hpc_workflow", unexpected_legacy_workflow)
+    return launcher
+
+
+@pytest.mark.parametrize("dry_run, expected_status", [(True, "dry_run"), (False, "success")])
+def test_no_argument_settings_dispatch_catgt(
+    configured_launcher, make_source, tmp_path, monkeypatch, dry_run, expected_status,
+):
+    """Check CatGT dispatch for a bool dry-run flag and a zero-based row excerpt."""
+    good, _ = make_source("good")
+    bad, _ = make_source("bad", malformed=True)
+    monkeypatch.setattr(configured_launcher, "DRY_RUN", dry_run)
+    monkeypatch.setattr(configured_launcher, "CATGT_INPUTS", [
+        {"binary": str(bad)},
+        {
+            "binary": good,
+            "rows": [2, 29] if dry_run else (2, 29),
+            "run_label": "configured",
+            "sample_numbers": good.with_name("sample_numbers.npy"),
+        },
+    ])
+
+    result = configured_launcher.main([])
+
+    assert result["dry_run"] is dry_run
+    assert result["failed"] == 1
+    bad_result, good_result = result["inputs"]
+    assert bad_result["status"] == "failed"
+    assert bad_result["error"]
+    assert good_result["status"] == expected_status
+    assert good_result["rows"] == (2, 29)
+    derived = tmp_path / "good/ephys/derived"
+    if dry_run:
+        assert not derived.exists()
+        assert not (tmp_path / "scratch").exists()
+        assert not (tmp_path / "bad/ephys/derived").exists()
+    else:
+        ap_path, = derived.rglob("*_tcat.imec0.ap.bin")
+        assert ap_path.name.startswith("configured")
+        assert ap_path.stat().st_size == (29 - 2) * CHANNEL_COUNT * 2
+        assert not list((tmp_path / "bad/ephys/derived").rglob("*_tcat.imec0.ap.bin"))
+
+
+def test_no_argument_settings_reject_invalid_rows(configured_launcher, make_source, monkeypatch, capsys):
+    """Check that a string row bound in editable settings has an actionable error."""
+    binary, _ = make_source("invalid-rows")
+    monkeypatch.setattr(configured_launcher, "CATGT_INPUTS", [{"binary": binary, "rows": (0, "2")}])
+
+    with pytest.raises(SystemExit) as error:
+        configured_launcher.main([])
+
+    assert error.value.code == 2
+    assert "rows" in capsys.readouterr().err
+
+
+def test_explicit_cli_ignores_editable_catgt_settings(
+    configured_launcher, make_source, wrapper, native_meta, tmp_path, monkeypatch,
+):
+    """Use fixture CLI paths while all editable settings contain unusable values."""
+    binary, _ = make_source("explicit-cli")
+    for setting in ("CATGT_WRAPPER", "CATGT_NATIVE_META", "CATGT_SCRATCH"):
+        monkeypatch.setattr(configured_launcher, setting, tmp_path / "unused")
+    monkeypatch.setattr(configured_launcher, "DRY_RUN", False)
+
+    summary = configured_launcher.main([
+        "--catgt-input", str(binary), "--catgt-wrapper", str(wrapper),
+        "--catgt-native-meta", str(native_meta), "--catgt-scratch", str(tmp_path / "cli-scratch"),
+    ])
+
+    assert summary["dry_run"] is True
+    assert summary["failed"] == 0
+    assert summary["inputs"][0]["source"] == str(binary)
+    assert not (tmp_path / "explicit-cli/ephys/derived").exists()
+
+
+@pytest.fixture
 def lab_wrapper():
     """Return the absolute CatGT wrapper Path if real integration is enabled."""
     configured_path = os.environ.get("EPHYS_TEST_CATGT_WRAPPER")

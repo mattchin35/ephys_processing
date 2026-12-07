@@ -13,6 +13,8 @@ import pytest
 def workflow(monkeypatch, tmp_path):
     """Use pytest fixtures; return (module, metadata-only recording), no units."""
     module = importlib.import_module("run_openephys_preprocessing")
+    monkeypatch.setattr(module, "USE_CATGT", False, raising=False)
+    monkeypatch.setattr(module, "DRY_RUN", True)
     monkeypatch.setattr(module, "SESSION_ROOT", tmp_path)
     (tmp_path / "ephys/raw").mkdir(parents=True)
     locations = np.column_stack((np.zeros(16), np.arange(16) * 20.0))
