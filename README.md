@@ -91,12 +91,18 @@ uv run --locked run_openephys_preprocessing.py
 
 Set `DRY_RUN = True` before running the same command to preview and validate
 the configured inputs without processing signal samples or writing outputs.
-The editable configuration uses `CATGT_INSTALL_DIR`, the directory containing
-the lab `CatGT` executable, and `CATGT_NATIVE_META`, the native NP2014 AP
-metadata file. The repo's `src/shell_scripts/run_catgt.sh` receives the
-executable path and each CatGT argument separately. It runs executable
-binaries directly and uses the system Linux loader for a readable lab binary
-that lacks execute permission.
+The editable configuration uses `CATGT_INSTALL_DIR` (default
+`~/Documents/spikeglx_tools/CatGT-linux`) on the workstation and
+`CATGT_CLUSTER_INSTALL_DIR` (default
+`/gs/gsfs0/users/mchin1/spikeglx_tools/CatGT-linux`) on the cluster.
+`RUN_ON_CLUSTER` defaults to `False`. Set it to `True` for no-argument editable
+CatGT runs on the cluster. The flag selects the installation path while the
+configured recordings, metadata, and `DRY_RUN` setting continue to apply.
+Explicit `--catgt-install-dir` CLI values take precedence. The native NP2014 AP
+metadata path is `CATGT_NATIVE_META`. The repo's
+`src/shell_scripts/run_catgt.sh` receives the executable path and each CatGT
+argument separately. It runs executable binaries directly and uses the system
+Linux loader for a readable lab binary that lacks execute permission.
 
 The editable artifact switches are `CATGT_WRITE_CHANNEL_QUALITY`,
 `CATGT_SAVE_PROBE_LAYOUT`, `CATGT_WRITE_CHANMAP`, and `CATGT_RUN_INSPECTION`.
@@ -130,7 +136,10 @@ frame interval `(start, stop)`; omit it to process the full file. Each input
 must be one contiguous run: a sample-counter gap or reset fails that input and
 reports the first discontinuity row and adjacent counter values. Set an
 optional `run_label` to distinguish runs or excerpts; use a fresh label for
-every repeat because existing destinations are preserved and never replaced.
+every repeat. Publication checks for an existing destination immediately
+before renaming the completed output directory into place. A destination found
+at that check is reported as a collision and preserved. A concurrent empty
+directory created after the check can be replaced by the rename.
 
 Alternatively, provide only the source and reference pair through repeatable
 `--catgt-input` or `--catgt-manifest`, together with `--catgt-install-dir DIR`
@@ -140,15 +149,24 @@ entry point settings above. CLI inputs default to metadata-only preview, and
 `--catgt-run` starts processing. The manifest supports row selections and path
 overrides. CatGT is an external dependency installed separately.
 
-The full local CT031 ProbeB pilot completed with inspection enabled using a
-fresh `inspection-addendum-full` label: 18,920,680 AP frames and 1,576,724 LF
-frames, with 384 consistent channel rows and all eight inspection artifacts.
-The `[120000, 165001)` excerpt produced 45,001 AP and 3,751 LF frames in
-5.110 seconds; the full run took 277.448 seconds and used 15,744,265,049 bytes.
-The full local bundle is ready for user review. Slurm qualification follows
-acceptance of that bundle. See the
-[CatGT implementation plan](docs/openephys_catgt_implementation_plan.md#local-probeb-validation-addendum)
-for the validation record.
+The CT031 ProbeB local and Slurm pilots completed. Slurm job 742028 passed the
+metadata-only dry run. Excerpt job 742038 produced the same 45,001 AP and 3,751
+LF frames as the workstation run. Full job 742040 completed with all eight
+inspection artifacts and 384 ordered channels matching the workstation. The
+cluster settings used `RUN_ON_CLUSTER = True` and the configured CT031 raw path.
+See the [CatGT implementation plan](docs/openephys_catgt_implementation_plan.md#cluster-probeb-validation-addendum)
+for labels, job logs, resource use, and output details.
+
+Submit from `~/ephys_processing` with the verified command below.
+
+```bash
+LD_LIBRARY_PATH="/gs/gsfs0/hpc01/rhel8/apps/conda3/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+  sbatch --export=ALL --ntasks=1 --cpus-per-task=1 --mem=16G --time=02:00:00 \
+  src/shell_scripts/hpc_openephys_preprocessing.sh
+```
+
+The resource options above override the existing wrapper's scheduler defaults
+for the full pilot.
 
 The supported scope is 30 kHz NP2014 broadband data with 384 saved neural
 channels, no SY column, and an external probe reference. See the

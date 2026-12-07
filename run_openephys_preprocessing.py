@@ -65,7 +65,9 @@ CATGT_INPUTS = [
 CATGT_NATIVE_META = (
     _CATGT_EXAMPLE_RAW_ROOT / "SpikeGLX/myRun_g0/myRun_g0_imec0/myRun_g0_t0.imec0.ap.meta"
 )
+RUN_ON_CLUSTER = False
 CATGT_INSTALL_DIR = Path.home() / "Documents/spikeglx_tools/CatGT-linux"
+CATGT_CLUSTER_INSTALL_DIR = Path("/gs/gsfs0/users/mchin1/spikeglx_tools/CatGT-linux")
 CATGT_WRITE_CHANNEL_QUALITY = True
 CATGT_SAVE_PROBE_LAYOUT = True
 CATGT_WRITE_CHANMAP = True
@@ -462,8 +464,9 @@ def parse_args(argv: list[str] | None = None, *, use_config: bool = False) -> ar
             parser.error("CatGT supports only the preprocess stage; set USE_CATGT = False for legacy stages")
         try:
             args.catgt_specs = _parse_catgt_inputs(CATGT_INPUTS, "CATGT_INPUTS", Path.cwd())
+            catgt_install_dir = CATGT_CLUSTER_INSTALL_DIR if RUN_ON_CLUSTER else CATGT_INSTALL_DIR
             for setting, value in {
-                "CATGT_INSTALL_DIR": CATGT_INSTALL_DIR,
+                "CATGT_INSTALL_DIR": catgt_install_dir,
                 "CATGT_NATIVE_META": CATGT_NATIVE_META,
             }.items():
                 if not isinstance(value, (str, Path)) or not value:
@@ -578,6 +581,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             inspection=inspection,
         )
         summary["dry_run"] = not args.catgt_run
+        summary["catgt_install_dir"] = str(args.catgt_install_dir)
         print(json.dumps(summary, indent=2))
         return summary
     if DRY_RUN:

@@ -1,6 +1,6 @@
 # Open Ephys CatGT implementation plan
 
-Implement CatGT preprocessing for full-width, 384-channel NP2014 Open Ephys streams in the CT031 no-SY layout. The local CatGT route and full ProbeB inspection bundle have been verified and are ready for user review. Slurm qualification follows acceptance of the bundle. [Workflow specification](openephys_catgt_workflow_spec.md) and [software design guidelines](SoftwareDesign.md)
+Implement CatGT preprocessing for full-width, 384-channel NP2014 Open Ephys streams in the CT031 no-SY layout. Local workstation processing and the matching Slurm ProbeB excerpt and full recording have been verified. [Workflow specification](openephys_catgt_workflow_spec.md) and [software design guidelines](SoftwareDesign.md)
 
 ## Architecture and dependencies
 
@@ -23,7 +23,7 @@ Document array shapes and units at each interface. Stage little-endian signed 16
 | Batch and exit status | Verify distinct destinations and source mappings for inputs with the same basename. When one input fails, verify that other valid results are published and that the launcher exits nonzero. |
 | CatGT integration | With the lab build, check byte-identical AP pass-through, AP/LF dimensions and LF row alignment, filter response, local CAR, and `gfix`. Verify native NP2014 parity. Compare AP/LF bytes from a standalone run and a repeat in a batch with another input of the same basename. |
 
-Implementation status: 41 targeted tests pass, including actual lab CatGT executable checks. A CT031 ProbeB excerpt from rows `[120000, 165001)` produced 45,001 AP and 3,751 LF frames; the four expected binaries/metadata files were published flat in the original session destination, and temporary work was removed. The requested source-level RED/GREEN workflow was completed during implementation. Cluster qualification remains pending.
+Implementation status: targeted tests, local CT031 ProbeB processing, and Slurm validation are complete. The Slurm metadata-only preview, excerpt, and full recording all succeeded. See the cluster validation addendum for job IDs, resource use, output comparison, and log location.
 
 ## Milestone 1 Local implementation and CT031 validation
 
@@ -37,15 +37,16 @@ Use memory maps and bounded chunks for waveform data and sample counters. Tempor
 
 Begin cluster work after local implementation and CT031 validation. Use the same Python launcher and the existing Slurm wrapper. Keep environment and filesystem settings in the cluster configuration and use the verified lab profile from the local milestone. [Cluster launch conventions](../README.md#open-ephys-preprocessing) and [Slurm wrapper](../src/shell_scripts/hpc_openephys_preprocessing.sh)
 
-1. Prepare the cluster checkout at the location expected by the wrapper. Build the locked Python environment there with `uv sync --locked` before submission. Confirm `uv` and the CatGT wrapper are usable from an allocated compute node.
-2. Configure session paths and scheduler log directory. Confirm the session's `ephys/derived` is writable and has enough space; the CatGT temporary workspace is created there, so there is no separate scratch setting. Check scheduler resources before submission. [Slurm resource options](https://slurm.schedmd.com/sbatch.html)
-3. Set `DRY_RUN = True` in the cluster checkout and submit through `sbatch src/shell_scripts/hpc_openephys_preprocessing.sh`. Review the resolved source, per-session derived destination, and CatGT profile reported by the job. Set `DRY_RUN = False` for the processing trials.
-4. Submit the same original CT031 recording and excerpt bounds used locally, with a fresh destination. Confirm successful completion, check the effective profile and CatGT version in the log, and compare AP/LF readback, dimensions, and source-row mappings with the local result.
-5. Complete the milestone with a successful Slurm run of one full CT031 probe. Verify both pairs and source-row correspondence at the expected `ephys/derived` destination. Record the launch command, CatGT installation, runtime, and storage use in the cluster validation record.
+1. **Complete:** the checkout at `~/ephys_processing`, locked environment, cluster CatGT installation, session paths, and scheduler log directory were available on a compute node.
+2. **Complete:** job 742028 passed the metadata-only dry run with `DRY_RUN = True`, `RUN_ON_CLUSTER = True`, and rows `[120000, 165001)`. It reported the configured raw source, resolved cluster CatGT path, destination, profile, and eight planned artifacts without creating the destination.
+3. **Complete:** excerpt job 742038 processed 45,001 AP frames and 3,751 LF frames in 56 seconds. Its result matched the workstation excerpt.
+4. **Complete:** full job 742040 processed the CT031 ProbeB recording with inspection enabled. AP/LF dimensions, all 384 ordered channels, and the eight inspection artifacts matched the workstation run. Temporary work was removed.
+
+The tested full-pilot command and detailed measurements are recorded in the [cluster ProbeB validation addendum](#cluster-probeb-validation-addendum). Scheduler resource options on that command overrode the existing wrapper defaults. The wrapper was unchanged.
 
 ## README deliverable
 
-**Complete:** the [project README](../README.md) documents editable inspection outputs, CLI alternatives, dry run, output and log locations, and the separate-argument CatGT launcher. The full local bundle is ready for user review. Cluster qualification follows acceptance of that bundle.
+**Complete:** the [project README](../README.md) documents editable inspection outputs, CLI alternatives, dry run, output and log locations, the separate-argument CatGT launcher, and the tested Slurm command.
 
 ## Orchestrator and worker assignments
 
@@ -118,4 +119,26 @@ Sol (`gpt-6.2-sol`) orchestrates the addendum. After plan approval, Sol starts o
 
 ## Local ProbeB validation addendum
 
-The full CT031 ProbeB run used the fresh `inspection-addendum-full` label and completed in 277.448 seconds, using 15,744,265,049 bytes. It produced 18,920,680 AP frames and 1,576,724 LF frames, 384 consistent channel rows, and all eight inspection artifacts. The `[120000, 165001)` excerpt produced 45,001 AP and 3,751 LF frames in 5.110 seconds. The full local bundle is ready for user review. Slurm qualification follows acceptance of that bundle, and no Slurm execution is recorded here.
+The full CT031 ProbeB run used the fresh `inspection-addendum-full` label and completed in 277.448 seconds, using 15,744,265,049 bytes. It produced 18,920,680 AP frames and 1,576,724 LF frames, 384 consistent channel rows, and all eight inspection artifacts. The `[120000, 165001)` excerpt produced 45,001 AP and 3,751 LF frames in 5.110 seconds.
+
+## Cluster ProbeB validation addendum
+
+The cluster checkout used the existing `src/shell_scripts/hpc_openephys_preprocessing.sh` wrapper and the editable Python settings `RUN_ON_CLUSTER = True` and `CATGT_CLUSTER_INSTALL_DIR = /gs/gsfs0/users/mchin1/spikeglx_tools/CatGT-linux`. The configured raw input was under `/gs/gsfs0/users/mchin1/contextProjectData/CT031/CT031_20261206_test/ephys/raw/`. No wrapper or configuration changes were made for these trials.
+
+From `~/ephys_processing`, the successful full-pilot submission was:
+
+```bash
+LD_LIBRARY_PATH="/gs/gsfs0/hpc01/rhel8/apps/conda3/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+  sbatch --export=ALL --ntasks=1 --cpus-per-task=1 --mem=16G --time=02:00:00 \
+  src/shell_scripts/hpc_openephys_preprocessing.sh
+```
+
+The resource options above overrode the wrapper's scheduler defaults for the full pilot. The wrapper remained unchanged.
+
+| Job | Result |
+|---|---|
+| `742028` | Metadata-only dry run completed successfully and reported rows `[120000, 165001)`, the selected cluster CatGT path, the profile, and eight planned artifacts. The expected destination was absent afterward. |
+| `742038` | Excerpt retry using the real session directory completed successfully in 56 seconds. It produced 45,001 AP frames, 3,751 LF frames, and 39,861,269 bytes, matching the workstation excerpt. Peak memory was 437,520 KiB. |
+| `742040` | Full run completed successfully in 15:35 using 15,744,264,839 bytes. It produced 18,920,680 AP frames at 30 kHz and 1,576,724 LF frames at 2.5 kHz. Peak memory was 15,961,532 KiB (about 15.22 GiB). All 384 ordered channel rows matched the workstation. |
+
+The full result used the label `inspection-slurm-full` in its session `catgt` destination. It contained `channel_quality.csv`, `channel_quality.json`, `probe_layout.png`, `chanMap.mat`, `inspection/metrics.pkl`, and the AP RMS, LF RMS, and LF PSD plots. Temporary staging and CatGT output were cleaned up. The full-run log is `/gs/gsfs0/users/mchin1/logs/openephys_preprocess_742040.log`.

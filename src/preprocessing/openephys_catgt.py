@@ -2,7 +2,6 @@
 
 from collections import Counter
 from collections.abc import Iterable
-import ctypes
 from datetime import datetime, timezone
 from hashlib import file_digest
 import json
@@ -376,15 +375,12 @@ def _verify_row_mapping(span: SourceSpan, counters: np.ndarray, frames: int,
 
 
 def _rename_without_replacing(source: Path, destination: Path) -> None:
-    """Atomically publish the source directory with Linux renameat2 NOREPLACE."""
-    libc = ctypes.CDLL(None, use_errno=True)
-    try:
-        renameat2 = libc.renameat2
-    except AttributeError as error:
-        raise OSError("Atomic CatGT publication requires Linux renameat2 support") from error
-    renameat2.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
-    renameat2.restype = ctypes.c_int
-    at_fdcwd, rename_noreplace = -100, 1
-    if renameat2(at_fdcwd, os.fsencode(source), at_fdcwd, os.fsencode(destination), rename_noreplace):
-        error_number = ctypes.get_errno()
-        raise OSError(error_number, os.strerror(error_number), destination)
+    """Check the destination Path, then atomically rename the assembled directory.
+
+    Both Paths are on the same filesystem. The separate check rejects any
+    existing entry, including a dangling symlink. A racing empty directory
+    created after the check can still be replaced by the rename.
+    """
+    if os.path.lexists(destination):
+        raise FileExistsError(f"CatGT destination already exists: {destination}")
+    source.rename(destination)
