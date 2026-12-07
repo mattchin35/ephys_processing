@@ -2,26 +2,28 @@
 
 ## Goal and handoff
 
-Produce CatGT-preprocessed AP and LF binary/metadata pairs from raw Open Ephys (OE) recordings. The supported scope is 30 kHz broadband NP2014 streams with 384 saved neural channels, no saved SY column, and an external probe reference. Each input represents one contiguous run. The adapter publishes results only after independent AP/LF readback and source-row checks pass.
+The Open Ephys (OE) adapter in `ephys_processing` produces CatGT AP and LF binary/metadata pairs and, when enabled, inspection reports. It accepts enabled NP2014 broadband recordings at exactly 30 kHz with 384 saved neural channels, zero voltage offset, and external reference index 0. The binary contains only neural columns. Each input selects one contiguous span from one recording and one probe stream.
 
 ## Workflow in ephys_processing
 
-Use `ephys_processing` for configuration, inspection, staging, shell invocation, and output verification. The editable configuration selects CatGT by default and supplies the input paths, `CATGT_INSTALL_DIR` (workstation directory containing Linux `CatGT`), `CATGT_CLUSTER_INSTALL_DIR` (cluster installation directory), and native NP2014 metadata. `RUN_ON_CLUSTER` defaults to false and selects the editable CatGT installation path. Explicit `--catgt-install-dir` remains authoritative. Editable inspection switches control per-shank quality reports, probe layout, Kilosort map, and AP/LF metrics and plots. See the [README's CatGT instructions](../README.md#catgt-broadband-preprocessing). The CLI supports source inputs through `--catgt-input` or `--catgt-manifest`, plus `--catgt-install-dir` and `--catgt-native-meta`. It defaults to metadata-only dry run and requires `--catgt-run` to process. Use the same entry point on the workstation and on Slurm. [Open Ephys entry point](../run_openephys_preprocessing.py) · [Launch conventions](../README.md#open-ephys-preprocessing)
+`run_openephys_preprocessing.py` is the entry point on the workstation and Slurm. Its editable settings select the CatGT route and the four inspection options by default. `RUN_ON_CLUSTER` selects the CatGT installation directory. Configure the recording and native reference separately. Set `DRY_RUN = True` to preview the editable configuration. Explicit CatGT CLI inputs preview by default, process with `--catgt-run`, and produce the AP/LF pairs and `validation.json`. The README gives workstation and tested Slurm commands. [Entry point](../run_openephys_preprocessing.py) and [launch instructions](../README.md#catgt-broadband-preprocessing)
 
-1. **Check inputs and destinations.** Resolve each source stream and sidecar, verify its session root, and check destination collisions. The metadata-only dry run reports selected streams, profile, and planned destinations.
-2. **Inspect and stage.** Check channel order, geometry, sample rate, scaling, frame count, and acquisition counters. A gap or reset fails the input at its first discontinuity; the workflow does not split one input into multiple runs. Stage its full-bandwidth data as a broadband SpikeGLX pair in a temporary directory inside that session's `ephys/derived`.
-3. **Run CatGT.** `src/shell_scripts/run_catgt.sh` receives the CatGT binary path and each CatGT argument separately. It invokes an executable binary directly and falls back to `/lib64/ld-linux-x86-64.so.2` for a readable, non-executable lab binary. Capture the command, exit status, and CatGT log.
-4. **Verify, inspect, and publish.** Independently read the AP and LF pairs, verify dimensions, calibration, metadata, and source-row correspondence. When editable inspection switches enable reports, generate and verify the per-shank quality reports, probe layout, Kilosort map, and AP/LF metrics and plots against the same verified channel records. Then publish the pairs, `validation.json`, and enabled inspection artifacts together. Explicit source CLI runs publish only the AP/LF pairs and `validation.json`. Temporary staging and unverified outputs are removed on completion. Record a per-input log under the shared `catgt/logs/` directory.
+1. **Resolve inputs.** Read recording metadata and sample counters, check binary size, and detect destination collisions before processing the batch. A dry run checks those inputs and reports the installation, row bounds, profile, and planned outputs. It reads sidecars and binary size without reading waveform samples or writing files.
+2. **Stage.** Use the verified channel map to write a broadband SpikeGLX pair in a temporary workspace inside the session's `ephys/derived`.
+3. **Process.** Invoke the lab CatGT build through the project shell wrapper and capture the command, exit status, and CatGT log.
+4. **Verify and publish.** Independently open both output pairs, check their channel order, calibration, dimensions, and source-row correspondence, then generate and verify any enabled inspection outputs. Publish the resulting bundle together and keep a per-input log when the recording destination can be resolved.
 
 ## Input contract
 
-Accept one OE broadband binary path or a list of one or more paths. Each path selects exactly one stream from one recording and must contain a single uninterrupted sample-counter sequence. For recordings under a session's `ephys/raw`, use that session root. Supply the session root explicitly for relocated binaries, along with matching `settings.xml`, `structure.oebin`, and `sample_numbers.npy` paths when they cannot be resolved from the recording tree.
+Each input is a path to `continuous.dat` or an equivalent broadband binary. The runner detects the session root from `ephys/raw` and locates `structure.oebin`, `settings.xml`, and `sample_numbers.npy` in the recording tree. Supply `session_root` and matching sidecar paths when needed for relocated inputs. An optional `stream_name` identifies the saved stream. An optional `imro` path supplies an export to cross-check against the recording.
 
-For a list, apply the single-file operation independently to every supplied item. Files may come from different sessions, devices, or streams. Keep each source read-only. Output paths are keyed by source recording identity and optional `run_label`, including when several files share the basename `continuous.dat`. Check all destinations before processing. Publication checks whether the destination exists immediately before renaming the completed output directory. A destination present at that check is reported as a collision and preserved. A concurrent empty directory created after the check can be replaced by the rename. Use a fresh label for a repeat run. A sample-counter gap or reset fails that input with the first source row and adjacent values. Continue with other inputs in a batch and return per-input status and paths, including the log path when available.
+The optional `rows` selection is a nonempty, zero-based half-open range `[start, stop)` within the file. The default covers the full file. `sample_numbers.npy` must be a one-dimensional integer array with one counter per binary frame. Counters must advance by one throughout the selected span. A gap, duplicate, or reset fails the input at the first discontinuity and reports the source row and adjacent counter values.
+
+Inputs in a batch may come from different sessions, devices, or streams. The runner uses read-only access to the original recordings, reports failures per input, and continues processing other valid inputs. Use a fresh `run_label` for repeats or multiple excerpts of the same recording.
 
 ## Session output layout
 
-Use the existing sanitized stream directory under `<session>/ephys/derived`. Put CatGT products in that stream's `catgt` subdirectory. Within it, key each destination by the recording identity, including the acquisition folder, experiment, and recording; append an optional run label. Source-stem-based CatGT filenames preserve identity for the output pairs.
+Each destination is keyed by the sanitized stream name, recording identity, and optional `run_label`. The recording identity includes the acquisition folder, experiment, and recording. Output filenames use the source stem with characters other than ASCII letters, digits, hyphens, and underscores replaced by underscores.
 
 ```text
 <session>/ephys/derived/<sanitized-stream>/catgt/
@@ -31,57 +33,74 @@ Use the existing sanitized stream directory under `<session>/ephys/derived`. Put
     <source-stem>_g0_tcat.imec0.lf.bin
     <source-stem>_g0_tcat.imec0.lf.meta
     validation.json
+    channel_quality.csv      # Optional per-shank quality results in AP column order
+    channel_quality.json     # Optional quality results and detector settings
+    probe_layout.png         # Optional plot of verified probe-wide coordinates
+    chanMap.mat              # Optional Kilosort map for the verified AP columns
+    inspection/              # Optional waveform metrics and plots
+      metrics.pkl
+      ap_rms.png
+      lf_rms.png
+      lf_psd.png
   logs/
     <run logs>
 ```
 
-Check collisions at the per-input destination, `<recording-run>`. The stream and `catgt` directories are shared parents; logs are in the sibling `catgt/logs/` directory. Staging and unverified outputs are held in an automatically cleaned temporary directory inside the session's `ephys/derived`. Final paths belong to their respective sessions even when inputs from several sessions are submitted together.
+`RUN_ON_CLUSTER` changes the binary installation path. Outputs always follow each input's session. The first processing run creates `ephys/derived` as needed. The `.catgt-*` workspace under it holds staging, CatGT output, and the assembled bundle. The runner cleans temporary work on completion or a handled failure.
+
+The runner checks for duplicate or existing destinations before processing. Immediately before publication it checks the final path again, including for dangling symlinks, then renames the assembled directory into place on the same filesystem. A path present at the check is preserved. A concurrent empty directory created between the check and rename can be replaced. This ordinary directory rename was qualified on the cluster's NFS mount.
 
 ## CT031 pilot data and reference files
 
-The pilot data are under `/home/matt/Documents/EXPERIMENTS/contextProjectData/CT031/CT031_20261206_test/ephys/raw/`, in `OpenEphys` and `SpikeGLX`.
+The workstation pilot data are under `/home/matt/Documents/EXPERIMENTS/contextProjectData/CT031/CT031_20261206_test/ephys/raw/`, in `OpenEphys` and `SpikeGLX`. The equivalent cluster raw root is `/gs/gsfs0/users/mchin1/contextProjectData/CT031/CT031_20261206_test/ephys/raw/`.
 
 | Example | Files or information | Use in the pilot |
 |---|---|---|
 | Open Ephys ProbeA and ProbeB | Record Node 108, `experiment1/recording1`, with the matching settings and continuous-data sidecars | Both streams are NP2014 with 384 neural columns and 18,920,680 contiguous rows starting at acquisition sample 171,780. ProbeB exercises geometry across four shanks. |
-| Native NP2014 SpikeGLX data | `SpikeGLX/myRun_g0` with the `imec0` and `imec1` AP pairs | `imec0` matches ProbeA's serial and all 384 sites. Use it as the native metadata reference and the source of a controlled parity excerpt. `imec1` matches ProbeB's serial and has a different site selection. |
+| Native NP2014 SpikeGLX data | `SpikeGLX/myRun_g0` with the `imec0` and `imec1` AP pairs | The ProbeB pilot used the `imec0` AP `.meta` for the NP2014 schema and ADC calibration. The staged and published pairs carry the Open Ephys ProbeB serial and site map. ProbeA's native serial and site map belong to its own recording. |
 | Optional OE IMRO exports | The CT031 PFC and HPC IMRO files in `OpenEphys` | Cross-check the probe configuration reconstructed from the recording. The reconstruction matched all 384 IMRO channel entries on each probe. |
-
-Use a short contiguous excerpt to check conversion. Keep the first original row, corresponding acquisition sample number, and exact slice bounds. Use a complete stream to verify the output dimensions and source-row mapping.
 
 ## 1. Inspect and stage the broadband input
 
-1. Identify the raw NP2014 broadband stream. Verify the sample rate, nominally 30 kHz, the 384 saved neural columns, and the upstream processor chain. The LF output requires the original low-frequency content.
-2. Read `continuous.dat` as little-endian signed 16-bit integers in sample-major order. Check that file size equals `2 × 384 × number_of_rows`. Verify that the per-row sample-number array has that length and advances by one throughout the selected rows. A gap, duplicate, or reset fails the input at the first discontinuity with its source row and adjacent counter values; segment splitting is not implemented.
-3. Resolve the relationship between saved columns, acquisition channels, and sites from the recording metadata, including any OE Channel Map processor. If the saved columns were reordered, stage them in acquisition order and record the permutation.
-4. Stage the selected contiguous span as a SpikeGLX-style pair inside the temporary workspace under the source session's `ephys/derived`. The staged `.ap` pair contains the full bandwidth and is removed with the workspace after processing.
+### Resolve channel identities
 
-SpikeInterface is useful for opening and selecting the OE stream, inspecting probe properties, and independently reading back the staged pair. Its generic binary writer supplies samples. The adapter must also supply CatGT-compatible metadata. Chunked reads/writes or a memory map keep full sessions practical.
+Use `structure.oebin` to identify the saved stream and its on-disk column order. Use `settings.xml` and ProbeInterface to identify the NP2014 probe, serial, acquisition channels, banks, shanks, electrode IDs, positions, and reference. The supported upstream histories are `Neuropix-PXI -> Record Node` and `Neuropix-PXI -> Channel Map -> Record Node`. Without an OE Channel Map, the saved channel name identifies the XML acquisition key. With a Channel Map, the ProbeInterface `settings_channel_key` annotation associates each saved column with its XML acquisition key. In either case, the saved OE channel name is retained as `source_channel_id`.
+
+Require all acquisition channels 0 through 383 exactly once and a unique `(shank, electrode)` for each. Cross-check the recording's `neuropixels.electrode_index` against the XML electrode ID and the ProbeInterface site. Check the bank and positions against the NP2014 layout and compare `channel.ypos` when present. Reject an ambiguous mapping or inconsistent recording metadata. If a supplied IMRO export disagrees or cannot be read, emit a warning and retain the mapping established by the recording. [Input mapping](../src/preprocessing/openephys_catgt_input.py)
+
+Sort by zero-based acquisition channel before staging. The permutation stored as `source_column_per_acquisition_channel` maps a staged column `k` back to its original saved OE column. Staged column `k` uses the samples in `OE[:, source_column_per_acquisition_channel[k]]` and the gain for that saved column.
 
 ### Numeric conversion
 
-Let `g_OE` be µV per stored OE count for a neural channel, from the actual recording. Let `g_GLX` be µV per native SpikeGLX ADC count for that exact probe. The imec AP metadata give the following conversion.
+On disk, OE and staged SpikeGLX binaries are frame-major with interleaved, little-endian signed 16-bit counts and 384 channels per frame. A complete frame is 768 bytes. The runner reads the raw input through a read-only memory map and always writes a fresh full-bandwidth `.ap.bin` and `.ap.meta` pair. It converts and writes chunks of up to 8,192 frames. The project's independent SpikeGLX reader exposes the staged binary as `(channels, frames)`.
+
+`g_OE` is the saved channel's `bit_volts` value in `structure.oebin`, expressed in µV per OE count for these streams. The native reference must be an NP2014 imec AP `.meta` with type code `2013`, `acqApLfSy=384,0,1`, and the expected ADC calibration of ±0.62 V, `imMaxInt=2048`, and `imChan0apGain=100`. Derive `g_GLX` in µV per native ADC count from the calibration fields.
 
 ```text
-g_GLX = 1,000,000 × imAiRangeMax / (imMaxInt × AP_gain)
+g_GLX = 1,000,000 × imAiRangeMax / (imMaxInt × imChan0apGain)
 source_µV = OE_count × g_OE
 GLX_count = round_to_nearest(source_µV / g_GLX)
 reconstructed_µV = GLX_count × g_GLX
 ```
 
-Use the verified model-appropriate gain and zero source offset for this formula. Check whether the reader returns raw counts or scaled µV. Apply the OE gain exactly once. Calculate in floating point, round once, and range-check against the probe's valid native ADC interval before casting to signed int16. Count and report any out-of-range samples and fail segment validation if any are found. CatGT uses the probe model internally for amplitude-sensitive operations, including `-gfix`.
+Apply the mapped OE gain once to the raw counts. Compute in floating point, round with `numpy.rint`, and require `-2048 <= GLX_count < 2048` before casting to int16. Any out-of-range count fails the input. The full-write quantization check requires an absolute error no larger than half a native ADC step plus `1e-6` µV.
 
 For CT031 the metadata give approximately 0.195 µV/OE count and 3.02734375 µV/GLX count. For example, 100 OE counts represent about 19.5 µV, round to 6 GLX counts, and read back as about 18.164 µV. The error is about 1.336 µV, within half a native count (about 1.514 µV). Use the scales verified for each input.
 
-When dtype, byte order, column order, offset and scale already match, the staged binary can be a read-only link to the OE data. Otherwise write converted chunks. Use the same physical-voltage validation for either path.
+Reopen the staged binary and check its dimensions, rate, byte size, and ADC gain. For all 384 channels, compare scaled readback against the corresponding permuted OE voltages in windows of up to 1,024 frames near the beginning, middle, and end of the selected span. Apply the same half-step tolerance. Record the maximum full-write quantization error and sampled readback error in `validation.json` under `stage`. [Staging and readback](../src/preprocessing/openephys_catgt_input.py)
 
 ### Metadata contract
 
-Use the matching OE recording metadata as the authority for probe identity, saved column order, and electrode selection. Use `structure.oebin` for the saved stream and column order. Use `settings.xml` for the probe part and serial, channel-to-bank and shank assignments, electrode IDs and positions, and reference setting. Cross-check electrode IDs and other shared fields against the saved stream. Fail validation if the recording metadata cannot establish the mapping unambiguously.
+Write a fresh `.ap.meta` using the native reference for the NP2014 schema and calibration and the verified OE recording for the probe serial and site map. Rebuild these ordered entries from the same channel records used to write the samples.
 
-Reconstruct the IMRO entries and the saved channel and geometry maps from this verified configuration. Use the model's coordinate convention and an IMRO header accepted by the lab's CatGT build. When an OE session IMRO is available, compare its channel entries with the reconstructed entries. Report disagreements as warnings and retain the geometry established by the recording.
+| Field | Staged contents |
+|---|---|
+| `~imroTbl` | One entry per acquisition channel with its shank, bank, reference, and shank-local electrode ID |
+| `~snsGeomMap` | One enabled site per saved column with shank and shank-local `(x, y)` in µm |
+| `~snsChanMap` | One `APk;k:display_index` entry for each saved column `k`, with display numbering derived from shank and electrode order |
+| `~muxTbl` | The model's multiplexing map for CatGT |
 
-Use native NP2014 SpikeGLX metadata as a reference for the schema and ADC calibration. Write a fresh `.ap.meta` with the verified probe part, type, serial, IMRO, geometry and saved channel maps, and enabled-site flags. Set the sample rate, voltage calibration, staged filename, byte size, duration, and first sample for the segment. Recompute any emitted checksum. Include only run and processing fields that apply to the staged input.
+Set the sample rate, ADC calibration, temporary binary path, byte size, duration, and run-local first sample. The staged `.meta` omits a data checksum. The run manifest records SHA-256 hashes of the CatGT executable and the project wrapper as software provenance.
 
 NP2014 has 384 acquired neural channels and an available hardware SY word. The staged files save only the 384 neural channels, with these layout fields.
 
@@ -92,19 +111,21 @@ nSavedChans=384
 snsSaveChanSubset=0:383
 ```
 
-Use a **run-local `firstSample` of 0** and record the original OE first row and acquisition sample number in `validation.json`.
+Use `firstSample=0` for the staged pair. Record the original OE first row and acquisition sample number separately in `validation.json`. SpikeGLX display indices in `~snsChanMap` order graphs. File columns are in acquisition order. [SpikeGLX metadata reference](https://billkarsh.github.io/SpikeGLX/Sgl_help/Metadata_Help.html)
 
 ## 2. Run CatGT for both outputs
 
-Use the installed lab CatGT build. The configured profile is based on [sglx_multi_run_pipeline.py](/home/matt/Documents/ecephys_spike_sorting/ecephys_spike_sorting/scripts/sglx_multi_run_pipeline.py). Enable both AP and LF. The profile applies an order-12 Butterworth bandpass at 300–10,000 Hz to AP and at 1–500 Hz to LF, with AP local CAR at 40–160 µm and `-gfix=0.4,0.10,0.02`. Use decimation by 12 to derive LF at 2.5 kHz from a 30 kHz input.
+The runner uses the installed lab CatGT build. Its profile enables AP and LF, applies an order-12 Butterworth bandpass at 300–10,000 Hz to AP and at 1–500 Hz to LF, and uses AP local CAR at 40–160 µm with `-gfix=0.4,0.10,0.02`. Decimation by 12 derives LF at 2.5 kHz from a 30 kHz input. [Configured profile](../src/preprocessing/openephys_catgt.py)
 
-Leave the lab profile's default multiplexing time-shift correction enabled. Set `-startsecs=0` for an untrimmed start and `-no_auto_sync` to disable CatGT's automatic sync-edge extraction. The repo launcher passes each option as a separate argument. It accepts the CatGT executable path (under `CATGT_INSTALL_DIR`), not a `runit.sh` path. The implementation uses a session-local temporary workspace, so no separate scratch setting is needed.
+The profile leaves multiplexing time-shift correction enabled, uses `-startsecs=0` for an untrimmed start, and disables CatGT's automatic sync-edge extraction with `-no_auto_sync`. The project wrapper takes the selected `CatGT` executable path and each CatGT option separately. It uses `/lib64/ld-linux-x86-64.so.2` when the executable is readable and lacks execute permission. [Project wrapper](../src/shell_scripts/run_catgt.sh)
 
 ```bash
 /bin/sh src/shell_scripts/run_catgt.sh /path/to/CatGT-linux/CatGT -dir=/path/to/session/ephys/derived/.catgt-XXXX/stage -dest=/path/to/session/ephys/derived/.catgt-XXXX/output -run=continuous -g=0 -t=0 -prb_fld -out_prb_fld -prb=0 -ap -lf -no_auto_sync -startsecs=0 -apfilter=butter,12,300,10000 -lffilter=butter,12,1,500 -loccar_um=40,160 -gfix=0.4,0.10,0.02 -ap2lf_dwnsmp=12
 ```
 
-Expect `<source-stem>_g0_tcat.imec0.ap.bin` and matching `.ap.meta`, `.lf.bin`, and `.lf.meta` pairs in the temporary CatGT output tree. After verification, these four files are published flat in the recording destination along with `validation.json`. Use a successful shell exit, nonempty CatGT log, and independent readback to verify the run. Retain the effective command, CatGT installation fingerprint, source recording, probe serial, stream ID, scale factors, channel permutation, source row range, and decimation factor with the result.
+Before reading the output pairs, require a successful process exit and a nonempty `CatGT.log`. Open each `.bin`/`.meta` pair read-only. Check the int16 layout, byte and frame counts, sample rate, and gain. Compare the complete ordered `~imroTbl` and `~snsGeomMap` entries with the expected OE-derived map. Check `~snsChanMap`, saved channel subset and counts, probe identity, reference, and `firstSample` against the expected layout.
+
+AP and LF retain the same 384 saved column identities. The LF metadata may use `LF` in place of the `AP` channel labels in `~snsChanMap`, with the same channel and display indices. The LF check accepts `snsApLfSy=384,0,0` or `snsApLfSy=0,384,0`. The output `.meta` files retain the CatGT fields apart from `fileName`, which is set to the published binary path. [Output verification](../src/preprocessing/openephys_catgt.py)
 
 ## 3. Map AP and LF to the source rows
 
@@ -112,32 +133,51 @@ For one contiguous selected run, let `s` be the first original OE row included a
 
 | Output row | Original OE broadband row |
 |---|---|
-| AP row `k` | `s + k` |
-| LF row `j` | `s + D × j` |
+| AP frame `i` | `s + i` |
+| LF frame `j` | `s + D × j` |
 
-Record the run's original row range as zero-based start-inclusive and stop-exclusive indices. Include the acquisition sample number stored at row `s`. Within the run, original row `s + i` has acquisition sample number `sample_numbers[s] + i`.
+For `N = stop - start` input frames, AP has `N` frames at 30 kHz and LF has `1 + floor((N - 1) / 12)` frames at 2.5 kHz. Both use a run-local `firstSample` of zero. Each output binary has `2 × 384 × output_frames` bytes. The runner records the expected source row and checks the acquisition counter for the first, middle, and last output frames in each band. Within the selected span, original row `s + i` has acquisition sample number `sample_numbers[s] + i`.
 
-## Acceptance checks
+## Check channel order in a published run
 
-| Check | Passing result |
+1. **Start at the output column.** In `validation.json`, `channels[k]` describes zero-based AP and LF column `k`. In this workflow `ap_column` and `acquisition_channel` both equal `k`. Check that `source_column` equals `source_column_per_acquisition_channel[k]` and that those values form a permutation of 0 through 383.
+2. **Trace back to OE.** Use `source_column` to look up the saved channel entry for the manifest's `stream_id` in `structure.oebin`. Its name should match `source_channel_id` and its `neuropixels.electrode_index` should equal `1280 * shank + electrode`. The manifest stores shank-local electrode IDs.
+3. **Compare both SpikeGLX maps.** In each `.meta`, skip the map header and inspect entry `k` in `~imroTbl` and `~snsGeomMap`. The acquisition channel, bank, reference, shank, electrode ID, and geometry must match the same verified site. Compare `~snsChanMap` channel identities and indices in that order. Check file rate and frame count separately from channel order. The runtime check establishes ordered metadata and binary layout. The controlled waveform tests below exercise actual signal placement.
+4. **Trace the same column through inspection.** Check the report's `ap_column`, `source_column`, and `shank` against the manifest. At zero-based row `k` of `chanMap.mat`, `chanMap0ind` is `k`, `chanMap` is `k + 1`, and `kcoords` is `shank + 1`. Use `inspection.display_row_to_ap_column` for heatmap rows. Its first entry is the bottom row of the plot.
+
+In the verified full CT031 ProbeB run, saved OE column 383 (`CH383`) is AP and LF column 383 and belongs to shank 0, electrode 287. Kilosort uses index 384 for that column. The bottom heatmap row maps to AP column 240. This recording's saved columns were already in acquisition order. The permuted-source tests exercise the reordering step.
+
+### Inspection artifact order
+
+| Artifact | Source and ordering |
 |---|---|
-| **Staged reader and channel identity** | An independent reader opens the staged pair. Probe model, serial, shank/site and acquisition channel agree column-by-column with OE. Compare several channel traces, including channels 0 and 383 and different shanks when applicable. |
-| **Physical amplitude before CatGT** | Across quiet and high-amplitude windows near the start, middle and end, compare corresponding OE and staged samples in µV. For rounded values, maximum absolute error is at most half the native ADC step plus floating-point tolerance. For the link path, counts are identical. Check sign, offset, peak-to-peak size, and zero out-of-range samples. |
-| **Binary pass-through** | Run one segment with `-ap -no_auto_sync -no_tshift -startsecs=0` and no filter, reference, or artifact editing. The AP output must be byte-identical to the staged AP input, including its last column. This checks the wrapper and frame layout separately from voltage calibration. |
-| **Independent output readback and dimensions** | An independent reader opens both CatGT `.bin`/`.meta` pairs. Verify 384 neural columns, including channel 383, with the expected channel order, geometry, calibrated scale, sample rates, and zero local origins. For N input frames, AP has N frames and LF has `1 + floor((N−1)/D)` frames for N > 0. Each binary has `2 × 384 × output_frames` bytes. |
-| **Source-row correspondence** | For each segment, verify AP and LF row mappings against the source row range and acquisition sample-number sidecar, including a nonzero original start. With 30,001 AP frames and D=12, the 2,501st LF frame has zero-based row 2,500 and maps to OE row `s + 30,000`. Verify the mappings near the start, middle, and end of a complete CT031 stream. |
-| **Signal processing** | Use a synthetic broadband fixture with known low- and high-frequency tones, such as 10 Hz and 1 kHz. Compare interior samples away from filter boundaries. With the lab profile, 10 Hz should dominate LF and 1 kHz AP. Verify attenuation of a shared AP-band tone on nearby channels within the local CAR neighborhood. Check `gfix` edits against a known artifact and a clean interval. |
-| **Native SpikeGLX parity** | Use a short native NP2014 excerpt and make a controlled OE-style copy of its neural columns and sidecars. Run the native excerpt and the adapted copy through CatGT with the same settings, segment boundaries, and segment-local origin. If the native counts round-trip exactly, compare the 384 neural columns of the AP and LF outputs. If quantization prevents exact recovery, measure it separately. Use this controlled copy for waveform comparisons. |
-| **Session placement** | Each successful input appears under its session's `ephys/derived/<sanitized-stream>/catgt/<recording-run>/`, with flat AP/LF pairs and `validation.json`; logs are under the sibling `catgt/logs/`. |
-| **Batch and failures** | Inputs with the same basename receive distinct destinations. An existing destination or counter discontinuity reports a per-input error, preserves existing output, and does not prevent other valid inputs from finishing. |
+| `channel_quality.csv`, `channel_quality.json` | Run SpikeInterface `coherence+psd` on the selected raw OE rows independently per populated shank. Merge the labels by original saved column and write the results in AP column order, with source-column identity retained. |
+| `probe_layout.png` | Draw the verified sites in probe-wide coordinates. `x_probe_um = x_shank_um + 250 * shank`, and `y_um` is measured from the shank's lowest electrode row. |
+| `chanMap.mat` | Use AP column order and AP sample rate, with probe-wide coordinates and one-based shank groups. Each verified channel is marked connected. |
+| `inspection/metrics.pkl` | Store metrics in AP column order. Compute AP and LF RMS in µV using 1-second windows spaced 300 seconds apart. Compute LF Welch PSD in µV²/Hz using windows of up to 1,024 LF samples. |
+| AP RMS, LF RMS, and LF PSD plots | Sort display rows by shank, depth, lateral position, then AP column. Use the recorded display permutation to go from the plot back to the binary column. |
 
-**Validation status.** Local CT031 ProbeB validation and cluster qualification are complete. Slurm job `742028` passed the metadata-only dry run. Excerpt job `742038` produced 45,001 AP frames and 3,751 LF frames, matching the workstation result. Full job `742040` produced 18,920,680 AP frames and 1,576,724 LF frames, with 384 ordered channels matching the workstation and all eight inspection artifacts. The detailed record is in the [cluster ProbeB validation addendum](openephys_catgt_implementation_plan.md#cluster-probeb-validation-addendum).
+The runner reopens enabled reports, channel map, metrics, and plots before publication. [Inspection implementation](../src/preprocessing/openephys_catgt_inspection.py)
 
-## Pilot deliverables
+### Manifest reference
 
-For each successful input, deliver the four CatGT files and `validation.json` with measured voltage errors, output dimensions, source-row checks, any geometry warnings, and effective parameters. Keep per-input logs and report successes and failures in the batch summary.
+| `validation.json` group | Contents |
+|---|---|
+| Input and channel identity | Manifest version 3, source binary and counter paths, stream and serial, native reference, warnings, `source_column_per_acquisition_channel`, source gains in acquisition-channel order, and per-column `channels` rows with physical site identity, coordinates, and source, AP, and LF gains |
+| Time and binary layout | Source row bounds, first acquisition sample, LF decimation, stage voltage errors, and AP/LF output filenames, byte size, sample rate, frame counts, and source-row checks |
+| Provenance and inspection | CatGT profile and effective command, binary and wrapper fingerprints, per-input log path, and optional inspection settings, artifact paths, and display permutation |
 
-When inspection is enabled in editable settings, the verified inspection artifacts are published with the CatGT pairs. See the [README instructions](../README.md#catgt-broadband-preprocessing) and the [local ProbeB validation addendum](openephys_catgt_implementation_plan.md#local-probeb-validation-addendum).
+## Acceptance checks and pilot evidence
+
+| Evidence | Verified behavior |
+|---|---|
+| Reordered four-shank fixture | Staging reconstructs ordered IMRO and geometry rows and reads back the expected quantized counts for the first and last columns. Fixtures with mismatched site metadata, invalid file size, counter discontinuities, or ADC overflow fail. |
+| Deliberately swapped output maps | The runtime rejects swapped AP geometry rows or LF saved-channel map rows. Other valid inputs in the batch can finish. |
+| Live lab CatGT synthetic fixture | Permute source columns and put a 10 Hz tone on acquisition channel 0 and a 1 kHz tone on channel 383. With exact native counts, compare the entire staged binary and unfiltered AP pass-through byte for byte. Under the lab profile, find the LF tone on output column 0 and the AP tone on output column 383. Check frame counts, local origins, and repeat-run AP/LF bytes. |
+| Inspection fixtures | Check that source shank labels land on the correct AP columns and that Kilosort indices, geometry, metric axes, and display order match the verified channel map. A corrupted channel map or report failure prevents publication. |
+| CT031 ProbeB pilots | The workstation and Slurm runs verified the real recording layout and source-row mappings. The Slurm dry run (`742028`) previewed the excerpt. Excerpt job `742038` produced 45,001 AP frames and 3,751 LF frames for rows `[120000, 165001)`. Full job `742040` produced 18,920,680 AP frames and 1,576,724 LF frames. All 384 ordered channel records matched the workstation, and all eight inspection artifacts passed readback. |
+
+The saved-column permutation fixtures use a direct `Neuropix-PXI -> Record Node` chain. A dedicated OE Channel Map processor fixture, independent native-recording parity, and isolated CAR and `gfix` response tests are follow-up validation. [Automated tests](../tests/test_openephys_catgt.py), [local pilot](openephys_catgt_implementation_plan.md#local-probeb-validation-addendum), and [cluster qualification](openephys_catgt_implementation_plan.md#cluster-probeb-validation-addendum)
 
 ## References
 
