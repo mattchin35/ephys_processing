@@ -428,7 +428,9 @@ def configured_launcher(monkeypatch, install_dir, native_meta):
         "DRY_RUN": True,
         "CATGT_INPUTS": [],
         "CATGT_INSTALL_DIR": install_dir,
+        "CATGT_CLUSTER_INSTALL_DIR": install_dir,
         "CATGT_NATIVE_META": native_meta,
+        "RUN_ON_CLUSTER": False,
     }.items():
         monkeypatch.setattr(launcher, setting, value, raising=False)
 
@@ -514,6 +516,54 @@ def test_explicit_cli_ignores_editable_catgt_settings(
     assert summary["failed"] == 0
     assert summary["inputs"][0]["source"] == str(binary)
     assert not (tmp_path / "explicit-cli/ephys/derived").exists()
+
+
+@pytest.mark.parametrize("run_on_cluster", [False, True])
+def test_no_argument_dry_run_reports_selected_catgt_install_dir(
+    configured_launcher, make_source, install_dir, tmp_path,
+    monkeypatch, capsys, run_on_cluster,
+):
+    """Report the editable workstation or cluster CatGT path in dry-run JSON."""
+    binary, _ = make_source(f"cluster-selection-{run_on_cluster}")
+    cluster_install_dir = tmp_path / "cluster-catgt"
+    cluster_install_dir.symlink_to(install_dir, target_is_directory=True)
+    workstation_install_dir = install_dir if not run_on_cluster else tmp_path / "unused-workstation-catgt"
+    editable_cluster_install_dir = cluster_install_dir if run_on_cluster else tmp_path / "unused-cluster-catgt"
+    monkeypatch.setattr(configured_launcher, "CATGT_INPUTS", [{"binary": binary}])
+    monkeypatch.setattr(configured_launcher, "CATGT_INSTALL_DIR", workstation_install_dir)
+    monkeypatch.setattr(
+        configured_launcher, "CATGT_CLUSTER_INSTALL_DIR", editable_cluster_install_dir, raising=False
+    )
+    monkeypatch.setattr(configured_launcher, "RUN_ON_CLUSTER", run_on_cluster, raising=False)
+
+    summary = configured_launcher.main([])
+
+    expected_install_dir = cluster_install_dir if run_on_cluster else install_dir
+    assert summary["catgt_install_dir"] == str(expected_install_dir)
+    assert summary["failed"] == 0
+    assert summary["inputs"][0]["status"] == "dry_run"
+    printed_summary = json.loads(capsys.readouterr().out)
+    assert printed_summary["catgt_install_dir"] == str(expected_install_dir)
+    assert summary["dry_run"] is True
+
+
+def test_explicit_cli_install_dir_wins_when_cluster_flag_is_true(
+    configured_launcher, make_source, install_dir, native_meta, tmp_path, monkeypatch,
+):
+    """Keep the explicit CLI CatGT path when the editable cluster flag is enabled."""
+    binary, _ = make_source("explicit-cli-cluster")
+    cluster_install_dir = tmp_path / "cluster-catgt"
+    monkeypatch.setattr(configured_launcher, "RUN_ON_CLUSTER", True, raising=False)
+    monkeypatch.setattr(configured_launcher, "CATGT_CLUSTER_INSTALL_DIR", cluster_install_dir, raising=False)
+
+    summary = configured_launcher.main([
+        "--catgt-input", str(binary), "--catgt-install-dir", str(install_dir),
+        "--catgt-native-meta", str(native_meta),
+    ])
+
+    assert summary["catgt_install_dir"] == str(install_dir)
+    assert summary["failed"] == 0
+    assert summary["dry_run"] is True
 
 
 @pytest.fixture
