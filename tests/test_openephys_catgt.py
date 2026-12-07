@@ -420,7 +420,9 @@ def test_no_argument_settings_dispatch_catgt(
         assert not (tmp_path / "bad/ephys/derived").exists()
     else:
         ap_path, = derived.rglob("*_tcat.imec0.ap.bin")
-        assert ap_path.name.startswith("configured")
+        destination = Path(good_result["destination"])
+        assert destination.name.endswith("_configured")
+        assert ap_path.is_relative_to(destination)
         assert ap_path.stat().st_size == (29 - 2) * CHANNEL_COUNT * 2
         assert not list((tmp_path / "bad/ephys/derived").rglob("*_tcat.imec0.ap.bin"))
 
