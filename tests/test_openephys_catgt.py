@@ -181,9 +181,9 @@ def test_reordered_four_shank_staging(input_api, make_source, native_meta, tmp_p
     binary, codes = make_source("subject", source_order=np.arange(CHANNEL_COUNT)[::-1])
     recording = input_api.inspect_input(input_api.InputSpec(binary, rows=(1, 37)), native_meta)
     assert recording.session_root == tmp_path / "subject"
-    output = tmp_path / "segment.ap.bin"
-    segment, = input_api.find_segments(recording)
-    input_api.stage_segment(recording, segment, output)
+    output = tmp_path / "excerpt.ap.bin"
+    span = input_api.validate_contiguous_span(recording)
+    input_api.stage_input(recording, span, output)
 
     traces, meta, rate, shape = read_binary(output)
     assert rate == SAMPLE_RATE
@@ -238,14 +238,28 @@ def test_rejects_invalid_input(input_api, make_source, native_meta, fixture_opti
         input_api.inspect_input(input_api.InputSpec(binary), native_meta)
 
 
-def test_clips_segments_to_original_rows(input_api, make_source, native_meta):
-    """Report original row bounds and acquisition samples across a gap and reset."""
+def test_reports_contiguous_excerpt_in_original_rows(input_api, make_source, native_meta):
+    """Report original zero-based row bounds and the first acquisition sample."""
     counters = np.r_[np.arange(100, 113), np.arange(200, 215), np.arange(10, 19)]
     binary, _ = make_source("subject", counters=counters)
-    recording = input_api.inspect_input(input_api.InputSpec(binary, rows=(2, 34)), native_meta)
-    assert [(part.start, part.stop, part.first_sample) for part in input_api.find_segments(recording)] == [
-        (2, 13, 102), (13, 28, 200), (28, 34, 10),
-    ]
+    recording = input_api.inspect_input(input_api.InputSpec(binary, rows=(15, 28)), native_meta)
+    span = input_api.validate_contiguous_span(recording)
+    assert (span.start, span.stop, span.first_sample) == (15, 28, 202)
+
+
+@pytest.mark.parametrize("start, row, previous, current", [(2, 13, 112, 200), (15, 28, 214, 10)])
+def test_reports_first_discontinuity_in_original_rows(
+    input_api, make_source, native_meta, start, row, previous, current,
+):
+    """Reject a gap or reset and identify its zero-based row and adjacent counters."""
+    counters = np.r_[np.arange(100, 113), np.arange(200, 215), np.arange(10, 19)]
+    binary, _ = make_source("subject", counters=counters)
+    recording = input_api.inspect_input(input_api.InputSpec(binary, rows=(start, 34)), native_meta)
+    with pytest.raises(ValueError) as error:
+        input_api.validate_contiguous_span(recording)
+    message = str(error.value)
+    assert re.search(rf"\brow\D*{row}\b", message)
+    assert re.search(rf"\b{previous}\b.*\b{current}\b", message)
 
 
 def test_rejects_native_adc_overflow(input_api, make_source, native_meta, tmp_path):
@@ -254,27 +268,29 @@ def test_rejects_native_adc_overflow(input_api, make_source, native_meta, tmp_pa
     codes[5, 383] = 2048
     binary, _ = make_source("subject", codes=codes, gain=NATIVE_GAIN)
     recording = input_api.inspect_input(input_api.InputSpec(binary), native_meta)
-    segment, = input_api.find_segments(recording)
+    span = input_api.validate_contiguous_span(recording)
     output = tmp_path / "overflow.ap.bin"
     with pytest.raises(ValueError, match=r"(?i)ADC|overflow|range"):
-        input_api.stage_segment(recording, segment, output)
+        input_api.stage_input(recording, span, output)
 
 
 @pytest.fixture
-def wrapper(tmp_path):
-    """Return the executable Path to a wrapper that generates stand-in AP/LF pairs."""
-    path = tmp_path / "runit.sh"
+def install_dir(tmp_path):
+    """Return the installation directory Path for an executable CatGT fixture."""
+    directory = tmp_path / "CatGT installation"
+    directory.mkdir()
+    path = directory / "CatGT"
     path.write_text(
         "#!/bin/sh\n"
         f'exec "{sys.executable}" "{Path(__file__).with_name("catgt_fixture_wrapper.py")}" "$@"\n',
         encoding="ascii",
     )
     path.chmod(0o755)
-    return path
+    return directory
 
 
 def test_dry_run_does_not_map_waveforms_or_create_outputs(
-    input_api, run_batch, make_source, wrapper, native_meta, tmp_path, monkeypatch,
+    input_api, run_batch, make_source, install_dir, native_meta, tmp_path, monkeypatch,
 ):
     """Plan the excerpt without mapping the counts file or writing outputs."""
     binary, _ = make_source("subject")
@@ -287,68 +303,99 @@ def test_dry_run_does_not_map_waveforms_or_create_outputs(
         return original_memmap(filename, *args, **kwargs)
 
     monkeypatch.setattr(np, "memmap", guarded_memmap)
-    scratch = tmp_path / "scratch"
     result = run_batch(
         [input_api.InputSpec(binary, rows=(2, 29))],
-        wrapper=wrapper, native_meta=native_meta, scratch_root=scratch, dry_run=True,
+        install_dir=install_dir, native_meta=native_meta, dry_run=True,
     )
     assert result["failed"] == 0
     assert result["inputs"][0]["status"] == "dry_run"
-    assert not scratch.exists()
     assert not (tmp_path / "subject/ephys/derived").exists()
 
 
-def test_batch_publishes_good_inputs_and_keeps_failed_segment_unpublished(
-    input_api, run_batch, make_source, wrapper, native_meta, tmp_path,
+def test_batch_publishes_flat_pairs_and_cleans_failed_and_successful_runs(
+    input_api, run_batch, make_source, install_dir, native_meta, tmp_path,
 ):
-    """A later segment failure leaves its input unpublished and the next input intact."""
-    counters = np.r_[np.arange(1000, 1017), np.arange(2000, 2020)]
-    broken, _ = make_source("broken", counters=counters)
-    good, _ = make_source("good", counters=counters)
+    """Publish one AP pair and one LF pair, and clean session-local work paths."""
+    broken, _ = make_source("broken session")
+    good, _ = make_source("good session")
     broken_codes = np.fromfile(broken, dtype="<i2").reshape(-1, CHANNEL_COUNT)
-    broken_codes[17, 0] = 12345  # Wrapper fails only when this converted value is present.
+    broken_codes[17, 0] = 12345  # CatGT fixture fails when this converted value is present.
     broken_codes.tofile(broken)
     good_spec = input_api.InputSpec(good, rows=(3, 35))
     bad_spec = input_api.InputSpec(broken)
     good_destination = input_api.inspect_input(good_spec, native_meta).destination
     bad_destination = input_api.inspect_input(bad_spec, native_meta).destination
     result = run_batch(
-        [bad_spec, good_spec], wrapper=wrapper, native_meta=native_meta, scratch_root=tmp_path / "scratch",
+        [bad_spec, good_spec], install_dir=install_dir, native_meta=native_meta,
     )
 
     assert result["failed"] == 1
     assert [item["status"] for item in result["inputs"]] == ["failed", "success"]
-    assert all(Path(item["log_path"]).is_file() for item in result["inputs"])
     assert not bad_destination.exists()
+    assert "exit status 9" in result["inputs"][0]["error"]
+    for source, spec, item in zip((broken, good), (bad_spec, good_spec), result["inputs"]):
+        derived = input_api.inspect_input(spec, native_meta).session_root / "ephys/derived"
+        log = Path(item["log_path"]).read_text(encoding="utf-8")
+        staged, = re.findall(r"^Fixture staged input: (.+)$", log, re.MULTILINE)
+        output, = re.findall(r"^Fixture output directory: (.+)$", log, re.MULTILINE)
+        staged_path, output_dir = Path(staged), Path(output)
+        assert staged_path.name == f"{source.stem}_g0_t0.imec0.ap.bin"
+        for path in (staged_path, output_dir):
+            assert path.is_relative_to(derived)
+            assert not (derived / path.relative_to(derived).parts[0]).exists()
+
     validation = json.loads((good_destination / "validation.json").read_text(encoding="utf-8"))
     keys = ("source_start_row", "source_stop_row", "first_acquisition_sample", "lf_decimation")
-    assert [tuple(part[key] for key in keys) for part in validation["segments"]] == [
-        (3, 17, 1003, 12), (17, 35, 2000, 12),
-    ]
-    ap_paths = sorted(good_destination.rglob("*_tcat.imec0.ap.bin"))
-    lf_paths = sorted(good_destination.rglob("*_tcat.imec0.lf.bin"))
-    assert [path.stat().st_size for path in ap_paths] == [14 * 768, 18 * 768]
-    assert [path.stat().st_size for path in lf_paths] == [2 * 768, 2 * 768]
+    assert tuple(validation[key] for key in keys) == (3, 35, 1003, 12)
+    assert "segments" not in validation
+    assert validation["stage"]
+    assert set(validation["outputs"]) == {"ap", "lf"}
+    prefix = f"{good.stem}_g0_tcat.imec0"
+    assert {path.name for path in good_destination.iterdir()} == {
+        "validation.json", *(f"{prefix}.{band}.{suffix}"
+                             for band in ("ap", "lf") for suffix in ("bin", "meta")),
+    }
+    assert (good_destination / f"{prefix}.ap.bin").stat().st_size == 32 * CHANNEL_COUNT * 2
+    assert (good_destination / f"{prefix}.lf.bin").stat().st_size == 3 * CHANNEL_COUNT * 2
 
     marker = good_destination / "existing.txt"
     marker.write_text("keep", encoding="ascii")
     rerun = run_batch(
-        [good_spec], wrapper=wrapper, native_meta=native_meta, scratch_root=tmp_path / "scratch",
+        [good_spec], install_dir=install_dir, native_meta=native_meta,
     )
     assert rerun["failed"] == 1
     assert marker.read_text(encoding="ascii") == "keep"
 
 
-def test_cli_dry_run_default_and_partial_failure_exit(make_source, wrapper, native_meta, tmp_path):
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_batch_rejects_discontinuity_before_catgt(
+    input_api, run_batch, make_source, install_dir, native_meta, dry_run,
+):
+    """Reject nonconsecutive source samples before any CatGT execution or publication."""
+    counters = np.r_[np.arange(1000, 1017), np.arange(2000, 2020)]
+    binary, _ = make_source("discontinuity", counters=counters)
+    spec = input_api.InputSpec(binary, rows=(3, 35))
+    recording = input_api.inspect_input(spec, native_meta)
+
+    result = run_batch([spec], install_dir=install_dir, native_meta=native_meta, dry_run=dry_run)
+
+    assert result["failed"] == 1
+    item, = result["inputs"]
+    assert re.search(r"\brow\D*17\b.*\b1016\b.*\b2000\b", item["error"])
+    assert not recording.destination.exists()
+    if item.get("log_path"):
+        assert "Fixture staged input:" not in Path(item["log_path"]).read_text(encoding="utf-8")
+
+
+def test_cli_dry_run_default_and_partial_failure_exit(make_source, install_dir, native_meta, tmp_path):
     """Exercise the executable launcher and verify its batch exit status."""
     bad, _ = make_source("bad", malformed=True)
     good, _ = make_source("good")
-    scratch = tmp_path / "scratch"
     launcher = Path(__file__).resolve().parents[1] / "run_openephys_preprocessing.py"
     command = [
         sys.executable, str(launcher),
-        "--catgt-input", str(good), "--catgt-wrapper", str(wrapper),
-        "--catgt-native-meta", str(native_meta), "--catgt-scratch", str(scratch),
+        "--catgt-input", str(good), "--catgt-install-dir", str(install_dir),
+        "--catgt-native-meta", str(native_meta),
     ]
     dry = subprocess.run(command, capture_output=True, text=True, check=False)
     assert dry.returncode == 0, dry.stderr
@@ -364,16 +411,15 @@ def test_cli_dry_run_default_and_partial_failure_exit(make_source, wrapper, nati
 
 
 @pytest.fixture
-def configured_launcher(monkeypatch, wrapper, native_meta, tmp_path):
+def configured_launcher(monkeypatch, install_dir, native_meta):
     """Return the launcher module with CatGT settings pointing only to fixture paths."""
     launcher = importlib.import_module("run_openephys_preprocessing")
     for setting, value in {
         "USE_CATGT": True,
         "DRY_RUN": True,
         "CATGT_INPUTS": [],
-        "CATGT_WRAPPER": wrapper,
+        "CATGT_INSTALL_DIR": install_dir,
         "CATGT_NATIVE_META": native_meta,
-        "CATGT_SCRATCH": tmp_path / "scratch",
     }.items():
         monkeypatch.setattr(launcher, setting, value, raising=False)
 
@@ -416,13 +462,12 @@ def test_no_argument_settings_dispatch_catgt(
     derived = tmp_path / "good/ephys/derived"
     if dry_run:
         assert not derived.exists()
-        assert not (tmp_path / "scratch").exists()
         assert not (tmp_path / "bad/ephys/derived").exists()
     else:
         ap_path, = derived.rglob("*_tcat.imec0.ap.bin")
         destination = Path(good_result["destination"])
         assert destination.name.endswith("_configured")
-        assert ap_path.is_relative_to(destination)
+        assert ap_path == destination / f"{good.stem}_g0_tcat.imec0.ap.bin"
         assert ap_path.stat().st_size == (29 - 2) * CHANNEL_COUNT * 2
         assert not list((tmp_path / "bad/ephys/derived").rglob("*_tcat.imec0.ap.bin"))
 
@@ -440,17 +485,17 @@ def test_no_argument_settings_reject_invalid_rows(configured_launcher, make_sour
 
 
 def test_explicit_cli_ignores_editable_catgt_settings(
-    configured_launcher, make_source, wrapper, native_meta, tmp_path, monkeypatch,
+    configured_launcher, make_source, install_dir, native_meta, tmp_path, monkeypatch,
 ):
     """Use fixture CLI paths while all editable settings contain unusable values."""
     binary, _ = make_source("explicit-cli")
-    for setting in ("CATGT_WRAPPER", "CATGT_NATIVE_META", "CATGT_SCRATCH"):
+    for setting in ("CATGT_INSTALL_DIR", "CATGT_NATIVE_META"):
         monkeypatch.setattr(configured_launcher, setting, tmp_path / "unused")
     monkeypatch.setattr(configured_launcher, "DRY_RUN", False)
 
     summary = configured_launcher.main([
-        "--catgt-input", str(binary), "--catgt-wrapper", str(wrapper),
-        "--catgt-native-meta", str(native_meta), "--catgt-scratch", str(tmp_path / "cli-scratch"),
+        "--catgt-input", str(binary), "--catgt-install-dir", str(install_dir),
+        "--catgt-native-meta", str(native_meta),
     ])
 
     assert summary["dry_run"] is True
@@ -460,18 +505,18 @@ def test_explicit_cli_ignores_editable_catgt_settings(
 
 
 @pytest.fixture
-def lab_wrapper():
-    """Return the absolute CatGT wrapper Path if real integration is enabled."""
-    configured_path = os.environ.get("EPHYS_TEST_CATGT_WRAPPER")
+def lab_install_dir():
+    """Return the absolute CatGT installation Path if real integration is enabled."""
+    configured_path = os.environ.get("EPHYS_TEST_CATGT_INSTALL_DIR")
     if not configured_path:
-        pytest.skip("Set EPHYS_TEST_CATGT_WRAPPER to the verified lab runit.sh")
+        pytest.skip("Set EPHYS_TEST_CATGT_INSTALL_DIR to the lab CatGT installation directory")
     path = Path(configured_path).resolve()
-    assert path.is_file() and os.access(path, os.X_OK)
+    assert (path / "CatGT").is_file()
     return path
 
 
 def test_lab_catgt_no_sy_pass_through_and_profile(
-    lab_wrapper, input_api, run_batch, make_source, native_meta, tmp_path,
+    lab_install_dir, input_api, run_batch, make_source, native_meta, tmp_path,
 ):
     """Verify native count parity, the configured bands, and repeat-run bytes."""
     from src.preprocessing.preprocess_io import read_binary
@@ -486,19 +531,20 @@ def test_lab_catgt_no_sy_pass_through_and_profile(
     binary, _ = make_source("tones", counters=counters, gain=NATIVE_GAIN, codes=codes)
     spec = input_api.InputSpec(binary, rows=(1, counters.size))
     recording = input_api.inspect_input(spec, native_meta)
-    segment, = input_api.find_segments(recording)
+    span = input_api.validate_contiguous_span(recording)
     stage = tmp_path / "stage"
     staged = stage / "native_g0/native_g0_imec0/native_g0_t0.imec0.ap.bin"
     staged.parent.mkdir(parents=True)
-    input_api.stage_segment(recording, segment, staged)
+    input_api.stage_input(recording, span, staged)
     assert staged.read_bytes() == codes[1:].tobytes()
     output = tmp_path / "pass_through"
     output.mkdir()
+    launcher = Path(__file__).resolve().parents[1] / "src/shell_scripts/run_catgt.sh"
     result = subprocess.run(
         [
-            str(lab_wrapper),
-            f"-dir={stage} -dest={output} -run=native -g=0 -t=0 -prb=0 "
-            "-prb_fld -out_prb_fld -ap -no_auto_sync -no_tshift -startsecs=0",
+            "/bin/sh", str(launcher), str(lab_install_dir / "CatGT"),
+            f"-dir={stage}", f"-dest={output}", "-run=native", "-g=0", "-t=0", "-prb=0",
+            "-prb_fld", "-out_prb_fld", "-ap", "-no_auto_sync", "-no_tshift", "-startsecs=0",
         ],
         cwd=tmp_path, text=True, capture_output=True, check=False,
     )
@@ -509,7 +555,7 @@ def test_lab_catgt_no_sy_pass_through_and_profile(
     def process(specs):
         """Return successful runner results for a list of CatGT InputSpec items."""
         batch = run_batch(
-            specs, wrapper=lab_wrapper, native_meta=native_meta, scratch_root=tmp_path / "scratch",
+            specs, install_dir=lab_install_dir, native_meta=native_meta,
         )
         assert batch["failed"] == 0, batch
         return batch
