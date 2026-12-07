@@ -46,3 +46,24 @@ Begin cluster work after local implementation and CT031 validation. Use the same
 ## README deliverable
 
 Add a concise CatGT usage section to the [project README](../README.md). Include one tested workstation example that shows how to select CatGT, specify the Open Ephys input and `runit.sh` path, dry-run the workflow, and run preprocessing. Show where to find the AP and LF pairs, validation record, and logs under the session's `ephys/derived` directory. Add the tested Slurm invocation after cluster qualification. Link to the workflow spec for the processing and metadata details.
+
+## Orchestrator and worker assignments
+
+Sol (`gpt-6.2-sol`) is the orchestrator for the entire implementation. The orchestrator assigns one task at a time, reviews the result, and closes that worker before starting the next. At most one worker may be active at any time, including during tests, pilot runs, and cluster qualification. Workers report their changes and evidence to the orchestrator.
+
+| Task | Sol orchestrator | Worker |
+|---|---|---|
+| Tests and RED phase | Set the test boundaries, confirm the failures exercise the intended behavior, and commit the tests before production changes. | **Sol** writes the fixture and opt-in tests and runs the fixture suite. |
+| Open Ephys input and staging | Review the geometry, calibration, and source-row contracts. | **Sol** implements input resolution, segmentation, and calibrated staging. |
+| CatGT execution and publication | Review failure handling, readback, and collision-safe publication. | **Sol** implements shell execution, verification, and per-input publication. |
+| Launcher integration | Verify the route matches the plan and check the existing launcher behavior. | **Sol** implements configuration, dry run, and batch exit status. |
+| GREEN and REFACTOR | Review the integrated diff and resolve any change in scope. | **Sol** runs the new and existing tests and makes any needed fixes. |
+| Local CatGT preflight | Select the build for the pilot based on the reported evidence. | **Luna** checks the wrapper, runtime, version, and scratch space. |
+| Local integration and short CT031 excerpts | Review native parity, repeat-run equality, and both probe layouts. | **Sol** runs the opt-in checks and verifies CT031 excerpts. |
+| Complete local CT031 trial | Review the full-stream validation record before starting cluster qualification. | **Sol** runs one complete probe and checks the AP/LF outputs and source-row mapping. |
+| Cluster environment and Slurm configuration | Review the allocation, installation, and storage settings against the local results. | **Sol** prepares the cluster checkout and configuration and updates the scheduler directives. |
+| Cluster dry run | Check the reported source, destination, and CatGT profile before a real submission. | **Luna** submits the configured dry run and reports its log. |
+| Cluster excerpt and full recording | Review the excerpt against the local run before authorizing the full run. Review the full-run record to close the cluster milestone. | **Sol** runs and verifies the excerpt and then the complete probe. |
+| Project README | Verify the documented commands against the workstation and cluster runs. | **Luna** writes the workstation example after local validation and adds the Slurm invocation after cluster qualification. |
+
+Sol workers use `gpt-6.2-sol`. Luna workers use `gpt-6-luna` for bounded checks and documentation.

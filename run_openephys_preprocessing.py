@@ -9,7 +9,10 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from src.preprocessing.openephys_catgt_input import InputSpec
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -374,16 +377,100 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     Returns
     -------
     argparse.Namespace
-        Parsed arguments with ``stage`` as a string.
+        Workflow stage and optional CatGT input and runtime paths.
     """
     parser = argparse.ArgumentParser(description="Run Open Ephys preprocessing and inspection on a workstation or cluster.")
     parser.add_argument(
         "--stage",
         choices=VALID_STAGES,
-        default="all",
         help="Workflow stage to run. Use separate preprocess and inspect jobs for long recordings.",
     )
-    return parser.parse_args(argv)
+    catgt_inputs = parser.add_mutually_exclusive_group()
+    catgt_inputs.add_argument(
+        "--catgt-input", action="append", type=Path, metavar="PATH",
+        help="Open Ephys continuous.dat to process with CatGT. Repeat for multiple inputs.",
+    )
+    catgt_inputs.add_argument(
+        "--catgt-manifest", type=Path, metavar="PATH",
+        help="JSON list of CatGT inputs with per-recording excerpts or path overrides.",
+    )
+    parser.add_argument("--catgt-wrapper", type=Path, metavar="PATH", help="CatGT runit.sh.")
+    parser.add_argument("--catgt-native-meta", type=Path, metavar="PATH", help="Native NP2014 AP metadata.")
+    parser.add_argument("--catgt-scratch", type=Path, metavar="PATH", help="CatGT scratch directory.")
+    parser.add_argument("--catgt-run", action="store_true", help="Run CatGT. The default is a metadata-only dry run.")
+    args = parser.parse_args(argv)
+
+    paths = {
+        "--catgt-wrapper": args.catgt_wrapper,
+        "--catgt-native-meta": args.catgt_native_meta,
+        "--catgt-scratch": args.catgt_scratch,
+    }
+    args.catgt_specs = None
+    if args.catgt_input or args.catgt_manifest:
+        if args.stage not in (None, "preprocess"):
+            parser.error("CatGT supports only the preprocess stage")
+        missing = [option for option, path in paths.items() if path is None]
+        if missing:
+            parser.error(f"CatGT requires {', '.join(missing)}")
+
+        from src.preprocessing.openephys_catgt_input import InputSpec
+
+        try:
+            args.catgt_specs = (
+                _read_catgt_manifest(args.catgt_manifest)
+                if args.catgt_manifest else [InputSpec(binary=path) for path in args.catgt_input]
+            )
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+    elif args.catgt_run or any(paths.values()):
+        parser.error("CatGT options require --catgt-input or --catgt-manifest")
+
+    args.stage = args.stage or ("preprocess" if args.catgt_specs is not None else "all")
+    return args
+
+
+def _read_catgt_manifest(manifest: Path) -> list["InputSpec"]:
+    """Read a JSON list of InputSpec objects with paths relative to the manifest.
+
+    Entries require a binary path string. Other paths are optional strings.
+    The optional rows array contains two zero-based half-open source row bounds.
+    Return one InputSpec per entry, in manifest order.
+    """
+    from src.preprocessing.openephys_catgt_input import InputSpec
+
+    manifest = manifest.expanduser().absolute()
+    entries = json.loads(manifest.read_text(encoding="utf-8"))
+    if not isinstance(entries, list) or not entries:
+        raise ValueError(f"{manifest}: expected a nonempty JSON list of CatGT inputs")
+
+    path_fields = ("binary", "session_root", "settings_xml", "structure_oebin", "sample_numbers", "imro")
+    text_fields = ("run_label", "stream_name")
+    allowed_fields = {*path_fields, *text_fields, "rows"}
+    specs = []
+    for index, entry in enumerate(entries, start=1):
+        label = f"{manifest}, input {index}"
+        if not isinstance(entry, dict) or not entry.get("binary"):
+            raise ValueError(f"{label}: expected an object with a binary path")
+        unexpected = entry.keys() - allowed_fields
+        if unexpected:
+            raise ValueError(f"{label}: unknown fields {', '.join(sorted(unexpected))}")
+        for field in (*path_fields, *text_fields):
+            value = entry.get(field)
+            if value is not None and (not isinstance(value, str) or not value):
+                raise ValueError(f"{label}: {field} must be a nonempty string")
+        rows = entry.get("rows")
+        if rows is not None and (
+            not isinstance(rows, list) or len(rows) != 2 or any(type(row) is not int for row in rows)
+        ):
+            raise ValueError(f"{label}: rows must be a two-element JSON array of integers")
+        specs.append(InputSpec(
+            **{field: manifest.parent / Path(entry[field]).expanduser()
+               for field in path_fields if entry.get(field) is not None},
+            rows=tuple(rows) if rows is not None else None,
+            run_label=entry.get("run_label"),
+            stream_name=entry.get("stream_name"),
+        ))
+    return specs
 
 
 def main(argv: list[str] | None = None) -> dict[str, Any]:
@@ -398,9 +485,23 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     Returns
     -------
     dict[str, Any]
-        Validation report when DRY_RUN is True, otherwise the workflow summary.
+        CatGT batch result when selected. Otherwise, a validation report when
+        DRY_RUN is True or a workflow summary when DRY_RUN is False.
     """
     args = parse_args(argv)
+    if args.catgt_specs is not None:
+        from src.preprocessing.openephys_catgt import run_batch
+
+        summary = run_batch(
+            args.catgt_specs,
+            wrapper=args.catgt_wrapper,
+            native_meta=args.catgt_native_meta,
+            scratch_root=args.catgt_scratch,
+            dry_run=not args.catgt_run,
+        )
+        summary["dry_run"] = not args.catgt_run
+        print(json.dumps(summary, indent=2))
+        return summary
     if DRY_RUN:
         summary = validate_workflow_configuration(stage=args.stage)
         print("DRY RUN: validation passed; no processing outputs written.")
@@ -412,5 +513,5 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(int(bool(main().get("failed", 0))))
 

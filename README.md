@@ -75,6 +75,52 @@ functions are standalone examples with separate hardcoded sessions; use the
 root entry point above for routine runs. This workflow prepares data and
 inspection outputs; it does not run spike sorting.
 
+### CatGT broadband preprocessing
+
+Use the same entry point for the workstation CatGT workflow. The initial
+scope is 30 kHz NP2014 broadband data with 384 saved neural channels, no SY
+column, and an external probe reference. Cluster use is pending qualification.
+See the [CatGT workflow specification](docs/openephys_catgt_workflow_spec.md)
+for processing and metadata details.
+
+Create a JSON manifest containing one object per input. Paths may be absolute
+or relative to the manifest. This one-input shape matches the verified CT031
+ProbeB excerpt. Replace the example paths and use a fresh `run_label` for each
+run.
+
+```json
+[
+  {
+    "binary": "/data/CT031/session/ephys/raw/OpenEphys/acquisition/Record Node 108/experiment1/recording1/continuous/Neuropix-PXI-106.ProbeB/continuous.dat",
+    "session_root": "/data/CT031/session",
+    "rows": [120000, 165001],
+    "run_label": "probeB_excerpt_120000_165001"
+  }
+]
+```
+
+Run a dry run from the project root. Add `--catgt-run` to the same command
+to process the input.
+
+```bash
+uv run --locked run_openephys_preprocessing.py \
+  --catgt-manifest /data/config/ct031_probeB.json \
+  --catgt-wrapper /opt/CatGT-linux/runit.sh \
+  --catgt-native-meta /data/reference/NP2014_native.ap.meta \
+  --catgt-scratch /data/catgt_scratch
+```
+
+Keep the executable wrapper and scratch path free of spaces. Successful outputs
+go under `<session>/ephys/derived/<sanitized-stream>/catgt/<recording-run>/`.
+This directory contains a `validation.json` and a CatGT folder for each
+segment with its AP and LF `.bin`/`.meta` pairs. The input log is under the
+sibling `logs/` directory or the scratch `logs/` directory if the session
+location is unavailable. An existing destination is a collision. Choose a
+fresh run label for a repeat. In a batch, the launcher continues after an input fails and
+returns a nonzero exit status if any input failed. A single input can instead
+be selected with `--catgt-input /path/to/continuous.dat` when no row excerpt
+or path overrides are needed.
+
 Project Organization
 ------------
 
