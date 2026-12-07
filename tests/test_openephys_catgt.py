@@ -376,6 +376,79 @@ def test_batch_publishes_flat_pairs_and_cleans_failed_and_successful_runs(
     assert marker.read_text(encoding="ascii") == "keep"
 
 
+def test_batch_publishes_with_one_directory_rename(
+    input_api, run_batch, make_source, install_dir, native_meta, monkeypatch,
+):
+    """Observe one ordinary directory rename into the canonical output path."""
+    binary, _ = make_source("subject")
+    spec = input_api.InputSpec(binary)
+    destination = input_api.inspect_input(spec, native_meta).destination
+    renamed_directories = []
+    original_rename = os.rename
+
+    def record_rename(source, target, **directory_fds):
+        """Record the source directory Path for a rename to the final path."""
+        if Path(target) == destination:
+            source_directory = Path(source)
+            assert source_directory.is_dir()
+            assert (source_directory / "validation.json").is_file()
+            renamed_directories.append(source_directory)
+        original_rename(source, target, **directory_fds)
+
+    monkeypatch.setattr(os, "rename", record_rename)
+    result = run_batch([spec], install_dir=install_dir, native_meta=native_meta)
+
+    assert result["failed"] == 0, result["inputs"]
+    assert len(renamed_directories) == 1
+    assert destination.is_dir()
+    assert not destination.is_symlink()
+    assert not renamed_directories[0].exists()
+
+
+@pytest.mark.parametrize("collision", ["empty_directory", "dangling_symlink"])
+def test_batch_preserves_destination_created_during_processing(
+    input_api, run_batch, make_source, install_dir, native_meta, monkeypatch, collision,
+):
+    """Preserve a late destination collision and clean the unpublished work."""
+    binary, _ = make_source("subject")
+    spec = input_api.InputSpec(binary)
+    recording = input_api.inspect_input(spec, native_meta)
+    destination = recording.destination
+    missing_target = Path("missing-output")
+    catgt = importlib.import_module("src.preprocessing.openephys_catgt")
+    original_run_catgt = catgt._run_catgt
+
+    def run_catgt_with_collision(recording, span, work, assembly, log, executable):
+        """Assemble verified output, add a collision, and return validation metadata.
+
+        Accept the same recording and sample span, Paths, and open log as
+        _run_catgt. Return its validation dict with waveform shapes and units unchanged.
+        """
+        validation = original_run_catgt(recording, span, work, assembly, log, executable)
+        assert not os.path.lexists(destination)
+        if collision == "empty_directory":
+            destination.mkdir()
+        else:
+            destination.symlink_to(missing_target, target_is_directory=True)
+        return validation
+
+    monkeypatch.setattr(catgt, "_run_catgt", run_catgt_with_collision)
+    result = run_batch([spec], install_dir=install_dir, native_meta=native_meta)
+
+    assert result["failed"] == 1
+    item, = result["inputs"]
+    assert item["status"] == "failed"
+    assert "exists" in item["error"]
+    assert str(destination) in item["error"]
+    if collision == "empty_directory":
+        assert destination.is_dir()
+        assert not list(destination.iterdir())
+    else:
+        assert destination.readlink() == missing_target
+        assert not destination.exists()
+    assert not list((recording.session_root / "ephys" / "derived").glob(".catgt-*"))
+
+
 @pytest.mark.parametrize("dry_run", [True, False])
 def test_batch_rejects_discontinuity_before_catgt(
     input_api, run_batch, make_source, install_dir, native_meta, dry_run,
